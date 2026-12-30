@@ -1,0 +1,19 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Connect · Lofn</title>
+<style>body{font:1rem/1.6 system-ui;max-width:36rem;margin:3rem auto;padding:1rem;overflow-wrap:anywhere}button,input,select{padding:.5rem}</style>
+<h1>Connect {{.ClientName}}</h1>
+<p>Return to <strong>{{.RedirectHost}}</strong></p>
+<p>Service · {{.Resource}}</p><p>Permissions · {{.Scope}}</p>
+<form method="get"><input type="hidden" name="request" value="{{.ID}}">
+<select name="tenant">{{range .Tenants}}<option value="{{.ID}}" {{if eq $.Tenant .ID}}selected{{end}}>{{.Name}}</option>{{end}}</select>
+<button>Choose tenant</button></form>
+<form action="/oauth/authorize" method="post">
+<input type="hidden" name="request" value="{{.ID}}"><input type="hidden" name="tenant" value="{{.Tenant}}">
+{{if .Tenant}}
+{{if .First}}<p>Use your user identity.</p>{{else}}
+<p><select name="agent"><option value="">New agent</option>{{range .Agents}}<option value="{{.ID}}">{{.Name}}</option>{{end}}</select>
+<input name="name" placeholder="New agent name"></p>{{end}}
+<button name="action" value="approve">Approve</button>{{end}}
+<button name="action" value="deny">Decline</button></form>

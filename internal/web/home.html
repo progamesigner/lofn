@@ -1,0 +1,66 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lofn</title>
+<style>body{font:1rem/1.6 system-ui;margin:3rem auto;padding:0 1rem;max-width:46rem;color:#152939;overflow-wrap:anywhere}button,input,select{padding:.5rem;margin:.2rem}form{margin:.5rem 0}h2{border-top:1px solid #ddd;padding-top:1rem}code{background:#eef;padding:.5rem}</style>
+<h1><a href="/">Lofn</a></h1>
+{{if .Result}}<p>Copy this now.</p><code>{{.Result}}</code>
+{{else if .Code}}
+{{if and .User .Join}}
+<form method="post" action="/invite"><input type="hidden" name="code" value="{{.Code}}"><button>Join with {{.Name}}</button></form>{{end}}
+<form class="key"><input type="hidden" name="code" value="{{.Code}}">
+{{if .Recover}}<input type="hidden" name="action" value="recover"><button>Replace all passkeys and sign out all devices</button>
+{{else}}<input name="name" placeholder="Display name" required><input type="hidden" name="action" value="register"><button>Register with a passkey</button>{{end}}</form>
+{{if not .User}}{{template "login"}}{{end}}
+{{else if .Remove}}
+<h2>Remove member and revoke these agents and machines?</h2>
+{{range .Agents}}<p>Agent · {{.Name}}</p>{{end}}{{range .Machines}}<p>Machine · {{.Name}}</p>{{end}}
+<form method="post" action="/"><input type="hidden" name="tenant" value="{{.Member.Tenant}}"><input type="hidden" name="id" value="{{.Remove}}"><button name="action" value="remove">Confirm removal</button></form>
+{{else if or (not .User) .Return}}{{template "login"}}
+{{else}}
+<p>{{.Name}} · {{.User}}</p>
+{{if not .Fresh}}<p>Verify again before making sensitive changes.</p>{{template "login"}}{{end}}
+{{range .Tenants}}<a href="/?tenant={{.ID}}">{{.Name}}</a> {{end}}
+<form method="post"><input name="name" placeholder="Tenant name" required><button name="action" value="tenant">Create tenant</button></form>
+{{with .Member.Tenant}}
+<h2>Members</h2>
+{{range $.Members}}<form method="post">{{.Name}}
+{{if $.Member.Owner}}<input type="hidden" name="tenant" value="{{$.Member.Tenant}}"><input type="hidden" name="id" value="{{.ID}}">
+<button name="action" value="promote">Make owner</button><button name="action" value="demote">Make member</button>
+<a href="/?tenant={{$.Member.Tenant}}&remove={{.ID}}">Remove</a>{{end}}</form>{{end}}
+{{if $.Member.Owner}}<form method="post"><input type="hidden" name="tenant" value="{{.}}"><button name="action" value="invite">Invite member</button></form>{{end}}
+<h2>Agents</h2>
+{{range $.Agents}}<form method="post">{{.Name}}<input type="hidden" name="tenant" value="{{$.Member.Tenant}}"><input type="hidden" name="id" value="{{.ID}}"><button name="action" value="revoke-agent">Revoke</button></form>{{end}}
+<form method="post"><input type="hidden" name="tenant" value="{{.}}"><input name="name" required placeholder="Agent name"><button name="action" value="agent">Create agent</button></form>
+<h2>Machines</h2>
+{{range $.Machines}}<form method="post">{{.Name}}<input type="hidden" name="tenant" value="{{$.Member.Tenant}}"><input type="hidden" name="id" value="{{.ID}}"><button name="action" value="machine">Revoke</button></form>{{end}}
+<form method="post"><input type="hidden" name="tenant" value="{{.}}"><input name="name" required placeholder="Machine name">
+{{range $.Services}}<label><input type="checkbox" name="service" value="{{.}}">{{.}}</label>{{end}}<button name="action" value="enroll">Get enrollment code</button></form>
+<h2>Connections</h2>
+{{range $.Grants}}<form method="post">{{.Name}}<input type="hidden" name="tenant" value="{{$.Member.Tenant}}"><input type="hidden" name="id" value="{{.ID}}"><button name="action" value="grant">Revoke</button></form>{{end}}
+{{end}}
+<h2>Passkeys</h2>{{if eq (len .Keys) 1}}<p>Add a second passkey so you can still sign in if you lose this one.</p>{{end}}
+{{range .Keys}}<form method="post">{{.Name}}<input type="hidden" name="id" value="{{.ID}}"><button name="action" value="passkey">Delete</button></form>{{end}}
+<form class="key"><input name="key" placeholder="Passkey name" required><input type="hidden" name="action" value="add"><button>Add passkey</button></form>
+<h2>Devices</h2>
+{{range .Devices}}<form method="post">{{.Name}}{{if eq .ID $.ID}} (current){{end}}<input type="hidden" name="id" value="{{.ID}}"><button name="action" value="device">Sign out</button></form>{{end}}
+{{end}}
+{{define "login"}}<form class="key"><input type="hidden" name="action" value="login"><button>Sign in with a passkey</button></form>{{end}}
+<p id="error" role="alert"></p>
+<script>
+for (const form of document.querySelectorAll('.key')) form.onsubmit = async event => {
+ event.preventDefault()
+ try {
+  const body = new URLSearchParams(new FormData(form))
+  const response = await fetch('/passkey/begin', {method:'POST',body})
+  if (!response.ok) throw Error(await response.text())
+  const {publicKey} = await response.json()
+  const login = body.get('action') === 'login'
+  const key = login ? await navigator.credentials.get({publicKey:PublicKeyCredential.parseRequestOptionsFromJSON(publicKey)})
+                    : await navigator.credentials.create({publicKey:PublicKeyCredential.parseCreationOptionsFromJSON(publicKey)})
+  const result = await fetch('/passkey/finish',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(key)})
+  if (!result.ok) throw Error(await result.text())
+  location.href = {{.Return}} || (login ? location.href : '/')
+ } catch (e) { document.getElementById('error').textContent = e.message }
+}
+</script>
