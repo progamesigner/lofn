@@ -64,7 +64,7 @@ func setCookie(w http.ResponseWriter, name, value string, age int) {
 
 func Current(tx *sql.Tx, r *http.Request) (Session, error) {
 	var u Session
-	err := tx.QueryRow(`SELECT user_id,s.id,name,verified FROM sessions s JOIN users u ON u.id=s.user_id WHERE hash=$1 AND expires>now()`, store.Hash(cookie(r, "session"))).Scan(&u.User, &u.ID, &u.Name, &u.Verified)
+	err := tx.QueryRow(`SELECT 'usr_'||user_id,s.id,name,verified FROM session s JOIN "user" u ON u.id=s.user_id WHERE hash=$1 AND expires>now()`, store.Hash(cookie(r, "session"))).Scan(&u.User, &u.ID, &u.Name, &u.Verified)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Session{}, nil
 	}
@@ -133,10 +133,10 @@ func (u user) WebAuthnCredentials() []webauthn.Credential { return u.Keys }
 
 func load(tx *sql.Tx, id string) (user, error) {
 	u := user{ID: id}
-	if err := tx.QueryRow("SELECT name FROM users WHERE id=$1", id).Scan(&u.Name); err != nil {
+	if err := tx.QueryRow(`SELECT name FROM "user" WHERE id=$1`, store.ID("usr_", id)).Scan(&u.Name); err != nil {
 		return u, err
 	}
-	rows, err := tx.Query("SELECT credential FROM passkeys WHERE user_id=$1", id)
+	rows, err := tx.Query("SELECT credential FROM passkey WHERE user_id=$1", store.ID("usr_", id))
 	if err != nil {
 		return u, err
 	}
@@ -162,7 +162,7 @@ type ceremony struct {
 
 func invite(tx *sql.Tx, tenant, hash string) (string, error) {
 	var recovery string
-	err := tx.QueryRow(`SELECT coalesce(recovery,'') FROM invites WHERE tenant_id IS NOT DISTINCT FROM NULLIF($1,'') AND hash=$2 AND expires>now()`, tenant, hash).Scan(&recovery)
+	err := tx.QueryRow(`SELECT coalesce('usr_'||recovery,'') FROM invite WHERE tenant_id IS NOT DISTINCT FROM $1 AND hash=$2 AND expires>now()`, store.ID("ten_", tenant), hash).Scan(&recovery)
 	return recovery, err
 }
 
@@ -191,7 +191,8 @@ func (s *Server) begin(w http.ResponseWriter, r *http.Request, tx *sql.Tx, curre
 			if c.Action == "recover" && id != "" {
 				u, err = load(tx, id)
 			} else if c.Action == "register" && id == "" && r.PostFormValue("name") != "" {
-				u = user{ID: "usr_" + rand.Text(), Name: r.PostFormValue("name")}
+				u.Name = r.PostFormValue("name")
+				err = tx.QueryRow("SELECT 'usr_'||uuidv7()").Scan(&u.ID)
 			} else {
 				return sql.ErrNoRows
 			}
@@ -216,10 +217,10 @@ func (s *Server) begin(w http.ResponseWriter, r *http.Request, tx *sql.Tx, curre
 		return err
 	}
 	id := rand.Text()
-	if _, err = tx.Exec("DELETE FROM webauthn_sessions WHERE expires<=now()"); err != nil {
+	if _, err = tx.Exec("DELETE FROM webauthn_session WHERE expires<=now()"); err != nil {
 		return err
 	}
-	if _, err = tx.Exec("INSERT INTO webauthn_sessions(hash,data) VALUES($1,$2)", store.Hash(id), data); err != nil {
+	if _, err = tx.Exec("INSERT INTO webauthn_session(hash,data) VALUES($1,$2)", store.Hash(id), data); err != nil {
 		return err
 	}
 	if err = tx.Commit(); err != nil {
@@ -232,14 +233,14 @@ func (s *Server) begin(w http.ResponseWriter, r *http.Request, tx *sql.Tx, curre
 
 func consume(tx *sql.Tx, tenant, hash, id string) error {
 	var recovery string
-	if err := tx.QueryRow(`DELETE FROM invites WHERE tenant_id IS NOT DISTINCT FROM NULLIF($1,'') AND hash=$2 AND expires>now() RETURNING coalesce(recovery,'')`, tenant, hash).Scan(&recovery); err != nil {
+	if err := tx.QueryRow(`DELETE FROM invite WHERE tenant_id IS NOT DISTINCT FROM $1 AND hash=$2 AND expires>now() RETURNING coalesce('usr_'||recovery,'')`, store.ID("ten_", tenant), hash).Scan(&recovery); err != nil {
 		return err
 	}
 	if recovery != "" && recovery != id {
 		return sql.ErrNoRows
 	}
 	if tenant != "" {
-		if _, err := tx.Exec("INSERT INTO memberships(tenant_id,id,user_id,role) VALUES($1,$2,$3,'member')", tenant, rand.Text(), id); err != nil {
+		if _, err := tx.Exec("INSERT INTO membership(tenant_id,user_id,role) VALUES($1,$2,'member')", store.ID("ten_", tenant), store.ID("usr_", id)); err != nil {
 			return err
 		}
 	}
@@ -265,7 +266,7 @@ func (s *Server) accept(w http.ResponseWriter, r *http.Request, tx *sql.Tx, curr
 func (s *Server) finish(w http.ResponseWriter, r *http.Request, tx *sql.Tx, current Session) error {
 	var data []byte
 	var c ceremony
-	if err := tx.QueryRow("DELETE FROM webauthn_sessions WHERE hash=$1 AND expires>now() RETURNING data", store.Hash(cookie(r, "challenge"))).Scan(&data); err != nil {
+	if err := tx.QueryRow("DELETE FROM webauthn_session WHERE hash=$1 AND expires>now() RETURNING data", store.Hash(cookie(r, "challenge"))).Scan(&data); err != nil {
 		return err
 	}
 	if err := json.Unmarshal(data, &c); err != nil {
@@ -295,7 +296,7 @@ func (s *Server) finish(w http.ResponseWriter, r *http.Request, tx *sql.Tx, curr
 			return sql.ErrNoRows
 		}
 		if c.Action == "register" {
-			if _, err = tx.Exec("INSERT INTO users VALUES($1,$2)", c.ID, c.Name); err != nil {
+			if _, err = tx.Exec(`INSERT INTO "user"(id,name) VALUES($1,$2)`, store.ID("usr_", c.ID), c.Name); err != nil {
 				return err
 			}
 		}
@@ -306,13 +307,13 @@ func (s *Server) finish(w http.ResponseWriter, r *http.Request, tx *sql.Tx, curr
 		}
 		if c.Action == "recover" {
 			for _, q := range []string{
-				"DELETE FROM sessions WHERE user_id=$1",
-				"DELETE FROM passkeys WHERE user_id=$1",
-				"DELETE FROM invites WHERE tenant_id IS NULL AND recovery=$1",
-				`UPDATE oauth_grants g SET revoked=true FROM memberships m
- WHERE g.tenant_id=m.tenant_id AND g.member_id=m.id AND m.user_id=$1 AND g.agent IS NULL`,
+				"DELETE FROM session WHERE user_id=$1",
+				"DELETE FROM passkey WHERE user_id=$1",
+				"DELETE FROM invite WHERE tenant_id IS NULL AND recovery=$1",
+				`UPDATE oauth_grant g SET revoked_at=now(),updated_at=now() FROM membership m
+ WHERE g.tenant_id=m.tenant_id AND g.member_id=m.id AND m.user_id=$1 AND g.agent IS NULL AND g.revoked_at IS NULL`,
 			} {
-				if _, err = tx.Exec(q, c.ID); err != nil {
+				if _, err = tx.Exec(q, store.ID("usr_", c.ID)); err != nil {
 					return err
 				}
 			}
@@ -323,12 +324,12 @@ func (s *Server) finish(w http.ResponseWriter, r *http.Request, tx *sql.Tx, curr
 		return err
 	}
 	if c.Action == "login" {
-		_, err = tx.Exec("UPDATE passkeys SET credential=$1,last_used=now() WHERE user_id=$2 AND id=$3", data, c.ID, k.ID)
+		_, err = tx.Exec("UPDATE passkey SET credential=$1,last_used=now(),updated_at=now() WHERE user_id=$2 AND credential_id=$3", data, store.ID("usr_", c.ID), k.ID)
 	} else {
 		if c.Key == "" {
 			c.Key = "Passkey"
 		}
-		_, err = tx.Exec("INSERT INTO passkeys(id,user_id,name,credential) VALUES($1,$2,$3,$4)", k.ID, c.ID, c.Key, data)
+		_, err = tx.Exec("INSERT INTO passkey(credential_id,user_id,name,credential) VALUES($1,$2,$3,$4)", k.ID, store.ID("usr_", c.ID), c.Key, data)
 	}
 	if err != nil {
 		return err
@@ -338,14 +339,14 @@ func (s *Server) finish(w http.ResponseWriter, r *http.Request, tx *sql.Tx, curr
 	}
 	session := rand.Text()
 	if current.ID != "" {
-		if _, err = tx.Exec("DELETE FROM sessions WHERE id=$1 AND user_id=$2", current.ID, current.User); err != nil {
+		if _, err = tx.Exec("DELETE FROM session WHERE id=$1 AND user_id=$2", current.ID, store.ID("usr_", current.User)); err != nil {
 			return err
 		}
 	}
-	if _, err = tx.Exec("DELETE FROM sessions WHERE expires<=now()"); err != nil {
+	if _, err = tx.Exec("DELETE FROM session WHERE expires<=now()"); err != nil {
 		return err
 	}
-	if _, err = tx.Exec("INSERT INTO sessions(hash,id,user_id) VALUES($1,$2,$3)", store.Hash(session), rand.Text(), c.ID); err != nil {
+	if _, err = tx.Exec("INSERT INTO session(hash,user_id) VALUES($1,$2)", store.Hash(session), store.ID("usr_", c.ID)); err != nil {
 		return err
 	}
 	if err = tx.Commit(); err != nil {

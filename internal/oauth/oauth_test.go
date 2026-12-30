@@ -9,6 +9,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"net/http"
@@ -23,6 +24,7 @@ import (
 	virtual "github.com/descope/virtualwebauthn"
 	jose "github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/progamesigner/lofn/internal/store"
 	"github.com/progamesigner/lofn/internal/testpg"
 	"github.com/progamesigner/lofn/internal/token"
@@ -296,7 +298,7 @@ func TestRefreshRetryAcrossServers(t *testing.T) {
 			t.Fatal("divergent rotation")
 		}
 		if expired {
-			_, e := p.db.Exec("UPDATE oauth_tokens SET used=now()-interval '31 seconds' WHERE tenant_id=$1 AND hash=$2", tenant, store.Hash(old.Get("refresh_token")))
+			_, e := p.db.Exec("UPDATE oauth_token SET used=now()-interval '31 seconds' WHERE tenant_id=$1 AND hash=$2", store.ID("ten_", tenant), store.Hash(old.Get("refresh_token")))
 			check(t, e)
 		} else {
 			w := expect(t, call(p.a, "/oauth/token", refresh(client, next)), 200)
@@ -385,7 +387,7 @@ func (p *pair) join(owner, member person, tenant string) string {
 	code := p.code(owner, tenant, "invite")
 	expect(p.t, call(p.b, "/invite", form{"code": {code}}, member.cookie), 303)
 	var id string
-	check(p.t, p.db.QueryRow("SELECT id FROM memberships WHERE tenant_id=$1 AND user_id=$2 AND NOT revoked", tenant, member.id).Scan(&id))
+	check(p.t, p.db.QueryRow("SELECT id FROM membership WHERE tenant_id=$1 AND user_id=$2 AND revoked_at IS NULL", store.ID("ten_", tenant), store.ID("usr_", member.id)).Scan(&id))
 	return id
 }
 
@@ -451,11 +453,11 @@ func TestTenantIsolation(t *testing.T) {
 	machine, k := p.machine(alice, a)
 	mb, _ := p.machine(bob, b)
 	var mid, keyID string
-	check(t, p.db.QueryRow("SELECT id FROM memberships WHERE tenant_id=$1 AND user_id=$2", b, bob.id).Scan(&mid))
-	check(t, p.db.QueryRow("SELECT encode(id,'hex') FROM passkeys WHERE user_id=$1", bob.id).Scan(&keyID))
+	check(t, p.db.QueryRow("SELECT id FROM membership WHERE tenant_id=$1 AND user_id=$2", store.ID("ten_", b), store.ID("usr_", bob.id)).Scan(&mid))
+	check(t, p.db.QueryRow("SELECT encode(credential_id,'hex') FROM passkey WHERE user_id=$1", store.ID("usr_", bob.id)).Scan(&keyID))
 	device := func(u person) string {
 		var id string
-		check(t, p.db.QueryRow("SELECT id FROM sessions WHERE hash=$1", store.Hash(u.cookie.Value)).Scan(&id))
+		check(t, p.db.QueryRow("SELECT id FROM session WHERE hash=$1", store.Hash(u.cookie.Value)).Scan(&id))
 		return id
 	}
 	machineToken := expect(t, call(p.b, "/oauth/token", assertion(t, machine, a, k)), 200)
@@ -508,7 +510,7 @@ func TestTenantIsolation(t *testing.T) {
 			}
 		})
 	}
-	if _, err := p.db.Exec("UPDATE oauth_grants SET agent=$1 WHERE tenant_id=$2 AND id=$3", p.claims(wa).Subject, b, c.Grant); err == nil {
+	if _, err := p.db.Exec("UPDATE oauth_grant SET agent=$1 WHERE tenant_id=$2 AND id=$3", store.ID("agt_", p.claims(wa).Subject), store.ID("ten_", b), store.ID("gr_", c.Grant)); err == nil {
 		t.Fatal("cross-tenant foreign key")
 	}
 	p.active(field(t, wb, "access_token"), service, true)
@@ -530,7 +532,7 @@ func TestDatabaseAndLogsContainNoCredentials(t *testing.T) {
 	secrets := []string{code, invite, enroll, u.cookie.Value, challenge.Value}
 	dump := func() {
 		t.Helper()
-		rows, e := p.db.Query("SELECT tablename FROM pg_tables WHERE schemaname=current_schema()")
+		rows, e := p.db.Query("SELECT quote_ident(tablename) FROM pg_tables WHERE schemaname=current_schema()")
 		check(t, e)
 		var tables []string
 		for rows.Next() {
@@ -570,8 +572,8 @@ func TestRecoveryAndSecurityChecks(t *testing.T) {
 	agent := p.connect(u, tenant, p.client())
 	id, k := p.machine(u, tenant)
 	var mid, pk string
-	check(t, p.db.QueryRow("SELECT id FROM memberships WHERE tenant_id=$1", tenant).Scan(&mid))
-	check(t, p.db.QueryRow("SELECT encode(id,'hex') FROM passkeys WHERE user_id=$1", u.id).Scan(&pk))
+	check(t, p.db.QueryRow("SELECT id FROM membership WHERE tenant_id=$1", store.ID("ten_", tenant)).Scan(&mid))
+	check(t, p.db.QueryRow("SELECT encode(credential_id,'hex') FROM passkey WHERE user_id=$1", store.ID("usr_", u.id)).Scan(&pk))
 	for _, f := range []form{action(tenant, "remove", mid), action(tenant, "demote", mid), action("", "passkey", pk)} {
 		expect(t, call(p.a, "/", f, u.cookie), 403)
 	}
@@ -582,7 +584,7 @@ func TestRecoveryAndSecurityChecks(t *testing.T) {
 	w := httptest.NewRecorder()
 	p.b.ServeHTTP(w, r)
 	expect(t, w, 403)
-	_, e := p.db.Exec("UPDATE sessions SET verified=now()-interval '6 minutes' WHERE user_id=$1", u.id)
+	_, e := p.db.Exec("UPDATE session SET verified=now()-interval '6 minutes' WHERE user_id=$1", store.ID("usr_", u.id))
 	check(t, e)
 	for _, op := range []string{"invite", "agent", "enroll", "promote"} {
 		f := action(tenant, op, mid)
@@ -773,7 +775,7 @@ func TestInsertsRemoveExpiredRows(t *testing.T) {
 		p.connect(u, tenant, client)
 	}
 	create()
-	tables := []string{"oauth_codes", "oauth_tokens", "sessions", "invites", "enrollment_codes"}
+	tables := []string{"oauth_code", "oauth_token", "session", "invite", "enrollment_code"}
 	for _, table := range tables {
 		res, e := p.db.Exec("UPDATE " + table + " SET expires=now()-interval '1 minute'")
 		check(t, e)
@@ -786,11 +788,11 @@ func TestInsertsRemoveExpiredRows(t *testing.T) {
 	u.cookie = nil
 	p.passkey("", "login", &u)
 	create()
-	_, e := p.db.Exec("INSERT INTO oauth_requests VALUES('old','{}',now()-interval '1 minute')")
+	_, e := p.db.Exec("INSERT INTO oauth_request(data,expires) VALUES('{}',now()-interval '1 minute')")
 	check(t, e)
 	q := form{"response_type": {"code"}, "client_id": {client}, "resource": {service}, "code_challenge": {"test"}, "code_challenge_method": {"S256"}}
 	expect(t, call(p.a, "/oauth/authorize?"+q.Encode(), nil, u.cookie), 303)
-	for _, table := range append(tables, "oauth_requests") {
+	for _, table := range append(tables, "oauth_request") {
 		var expired, live int
 		check(t, p.db.QueryRow("SELECT count(*) FILTER (WHERE expires<=now()), count(*) FILTER (WHERE expires>now()) FROM "+table).Scan(&expired, &live))
 		if expired != 0 || live == 0 {
@@ -830,9 +832,62 @@ func TestAuditActorsUseUserID(t *testing.T) {
 	p.machine(u, tenant)
 	for _, action := range []string{"invite", "agent", "enroll", "enrolled", "connect"} {
 		var actor string
-		check(t, p.db.QueryRow("SELECT actor FROM audit_events WHERE tenant_id=$1 AND action=$2", tenant, action).Scan(&actor))
+		check(t, p.db.QueryRow("SELECT actor FROM audit_event WHERE tenant_id=$1 AND action=$2", store.ID("ten_", tenant), action).Scan(&actor))
 		if actor != u.id {
 			t.Errorf("%s actor %s", action, actor)
 		}
 	}
+}
+
+func TestRegistrationCleanup(t *testing.T) {
+	p := setup(t)
+	u := p.user()
+	a, b := p.tenant(u), p.tenant(u)
+	client := p.client()
+	p.connect(u, a, client)
+	w := p.connect(u, b, client)
+	_, err := p.db.Exec("UPDATE oauth_client SET created_at=now()-interval '25 hours'")
+	check(t, err)
+	for i, tenant := range []string{a, b} {
+		_, err = p.db.Exec("UPDATE oauth_grant SET revoked_at=now(),updated_at=now() WHERE tenant_id=$1", store.ID("ten_", tenant))
+		check(t, err)
+		p.client()
+		if i == 0 {
+			expect(t, call(p.b, "/oauth/token", refresh(client, field(t, w, "refresh_token"))), 200)
+		}
+		var clients, grants int
+		check(t, p.db.QueryRow("SELECT count(*) FROM oauth_client WHERE id=$1", store.ID("rc_", client)).Scan(&clients))
+		check(t, p.db.QueryRow("SELECT count(*) FROM oauth_grant").Scan(&grants))
+		if clients != 1-i || grants != 2 {
+			t.Fatalf("after %d revocations: %d clients, %d grants", i+1, clients, grants)
+		}
+	}
+}
+
+func TestCredentialConstraints(t *testing.T) {
+	p := setup(t)
+	u := p.user()
+	tenant := p.tenant(u)
+	p.connect(u, tenant, p.client())
+	p.code(u, tenant, "enroll")
+	for _, q := range []string{
+		"INSERT INTO invite(hash,creator) VALUES('missing tenant',uuidv7())",
+		"INSERT INTO invite(hash,tenant_id,creator,recovery) SELECT 'mixed',tenant_id,id,user_id FROM membership",
+		"UPDATE enrollment_code SET services='{}'",
+		"UPDATE oauth_token SET used=now()",
+		"UPDATE oauth_token SET retry_key='key'",
+	} {
+		_, err := p.db.Exec(q)
+		var pg *pgconn.PgError
+		if !errors.As(err, &pg) || pg.Code != "23514" {
+			t.Errorf("%s: expected CHECK violation, got %v", q, err)
+		}
+	}
+}
+
+func TestRemovalPreviewWithUnknownMember(t *testing.T) {
+	p := setup(t)
+	u := p.user()
+	tenant := p.tenant(u)
+	expect(t, call(p.a, "/?tenant="+tenant+"&remove=unknown", nil, u.cookie), 200)
 }

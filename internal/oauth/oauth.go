@@ -225,12 +225,13 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback()
 	now := time.Now()
-	if _, err := tx.ExecContext(r.Context(), `DELETE FROM oauth_clients WHERE created_ms <= $1 AND NOT connected`, now.Add(-registrationTTL).UnixMilli()); err != nil {
+	if _, err := tx.ExecContext(r.Context(), `DELETE FROM oauth_client c WHERE created_at <= $1
+ AND NOT EXISTS (SELECT FROM oauth_grant WHERE client_id=c.id AND revoked_at IS NULL)`, now.Add(-registrationTTL)); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
 		return
 	}
 	var n, recent int
-	if err := tx.QueryRowContext(r.Context(), `SELECT COUNT(*), COUNT(*) FILTER (WHERE created_ms > $1) FROM oauth_clients`, now.Add(-time.Minute).UnixMilli()).Scan(&n, &recent); err != nil {
+	if err := tx.QueryRowContext(r.Context(), `SELECT COUNT(*), COUNT(*) FILTER (WHERE created_at > $1) FROM oauth_client`, now.Add(-time.Minute)).Scan(&n, &recent); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
 		return
 	}
@@ -243,15 +244,15 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_client_metadata", "error_description": "too many registered clients"})
 		return
 	}
-	id := random("rc_", 18)
+	var id string
 	secret, secretHash := "", ""
 	if method != "none" {
 		secret = random("rcs_", 32)
 		secretHash = store.Hash(secret)
 	}
 	uris, _ := json.Marshal(in.RedirectURIs)
-	if _, err := tx.ExecContext(r.Context(), `INSERT INTO oauth_clients (id, secret_hash, name, redirect_uris, created_ms) VALUES ($1, $2, $3, $4, $5)`,
-		id, secretHash, name, string(uris), now.UnixMilli()); err != nil {
+	if err := tx.QueryRowContext(r.Context(), `INSERT INTO oauth_client (secret_hash, name, redirect_uris, created_at)
+ VALUES ($1, $2, $3, $4) RETURNING 'rc_'||id`, secretHash, name, uris, now).Scan(&id); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
 		return
 	}
@@ -291,12 +292,14 @@ func (s *Server) client(r *http.Request, id string) (Client, error) {
 		return Client{ID: id}, nil
 	}
 	var c Client
-	var uris string
-	err := s.db.QueryRowContext(r.Context(), `SELECT id, name, redirect_uris, secret_hash FROM oauth_clients WHERE id = $1 AND (created_ms > $2 OR connected)`, id, time.Now().Add(-registrationTTL).UnixMilli()).Scan(&c.ID, &c.Name, &uris, &c.secretHash)
+	var uris []byte
+	c.ID = id
+	err := s.db.QueryRowContext(r.Context(), `SELECT name, redirect_uris, secret_hash FROM oauth_client c WHERE id = $1
+ AND (created_at > $2 OR EXISTS (SELECT FROM oauth_grant WHERE client_id=c.id AND revoked_at IS NULL))`, store.ID("rc_", id), time.Now().Add(-registrationTTL)).Scan(&c.Name, &uris, &c.secretHash)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Client{}, errors.New("unknown client_id")
 	}
-	if err != nil || json.Unmarshal([]byte(uris), &c.RedirectURIs) != nil {
+	if err != nil || json.Unmarshal(uris, &c.RedirectURIs) != nil {
 		return Client{}, errClientLookup
 	}
 	return c, nil
@@ -406,9 +409,9 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid request", 400)
 		return
 	}
-	id := random("ar_", 18)
-	if _, err = s.db.ExecContext(r.Context(), `WITH expired AS (DELETE FROM oauth_requests WHERE expires<=now())
- INSERT INTO oauth_requests(id,data) VALUES($1,$2)`, id, data); err != nil {
+	var id string
+	if err = s.db.QueryRowContext(r.Context(), `WITH expired AS (DELETE FROM oauth_request WHERE expires<=now())
+ INSERT INTO oauth_request(data) VALUES($1) RETURNING 'ar_'||id`, data).Scan(&id); err != nil {
 		http.Error(w, "database unavailable", 500)
 		return
 	}

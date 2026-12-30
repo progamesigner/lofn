@@ -5,7 +5,9 @@ Each access token identifies one tenant, one identity and one service.
 
 ## Run
 
-Build with Go 1.27.5 and give Lofn an empty PostgreSQL database and its own role.
+Build with Go 1.27.5 and give Lofn an empty PostgreSQL 18 database and its own role.
+Each replica applies pending migrations under a shared advisory lock at startup.
+Lofn rejects databases created by v0.1.0 and schemas newer than the binary.
 
 ```sh
 go build -ldflags "-X main.version=v$(cat VERSION)" ./cmd/lofn

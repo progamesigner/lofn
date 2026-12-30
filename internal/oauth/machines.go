@@ -1,7 +1,6 @@
 package oauth
 
 import (
-	"crypto/rand"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -29,17 +28,17 @@ func (s *Server) enroll(w http.ResponseWriter, r *http.Request) {
 		failure(w, err)
 		return
 	}
-	t, id := store.Tenant(in.Code), "ins_"+rand.Text()
+	t := store.Tenant(in.Code)
 	tx, err := store.Begin(r.Context(), s.db)
 	if err != nil {
 		failure(w, err)
 		return
 	}
 	defer tx.Rollback()
-	var creator string
-	err = tx.QueryRow(`WITH code AS (DELETE FROM enrollment_codes WHERE tenant_id=$1 AND hash=$2 AND expires>now() RETURNING *)
- INSERT INTO instances(tenant_id,id,creator,name,services,public_key)
- SELECT tenant_id,$3,creator,name,services,$4 FROM code RETURNING creator`, t, store.Hash(in.Code), id, data).Scan(&creator)
+	var creator, id string
+	err = tx.QueryRow(`WITH code AS (DELETE FROM enrollment_code WHERE tenant_id=$1 AND hash=$2 AND expires>now() RETURNING *)
+ INSERT INTO instance(tenant_id,creator,name,services,public_key)
+ SELECT tenant_id,creator,name,services,$3 FROM code RETURNING creator,'ins_'||id`, store.ID("ten_", t), store.Hash(in.Code), data).Scan(&creator, &id)
 	if err == nil {
 		err = store.AuditMember(tx, t, creator, "enrolled", id)
 	}
@@ -56,8 +55,8 @@ func (s *Server) enroll(w http.ResponseWriter, r *http.Request) {
 func instance(tx *sql.Tx, t, id, resource string) (jose.JSONWebKey, error) {
 	var data []byte
 	var k jose.JSONWebKey
-	err := tx.QueryRow(`SELECT i.public_key FROM instances i JOIN memberships m ON m.tenant_id=i.tenant_id AND m.id=i.creator
- WHERE i.tenant_id=$1 AND i.id=$2 AND NOT i.revoked AND NOT m.revoked AND i.services ? $3`, t, id, resource).Scan(&data)
+	err := tx.QueryRow(`SELECT i.public_key FROM instance i JOIN membership m ON m.tenant_id=i.tenant_id AND m.id=i.creator
+ WHERE i.tenant_id=$1 AND i.id=$2 AND i.revoked_at IS NULL AND m.revoked_at IS NULL AND i.services ? $3`, store.ID("ten_", t), store.ID("ins_", id), resource).Scan(&data)
 	if err != nil {
 		return k, err
 	}
@@ -93,10 +92,10 @@ func (s *Server) assertion(tx *sql.Tx, f url.Values, service bool) (token.Claims
 	if j.Claims(key.Key, &c) != nil || c.Subject != c.Issuer || c.Audience != s.cfg.Issuer || c.ID == "" || c.Expires <= now || c.Expires > now+60 || f.Has("client_id") && f.Get("client_id") != c.Issuer {
 		return c, invalidClient
 	}
-	if _, err = tx.Exec("DELETE FROM assertions WHERE expires<=$1", now); err != nil {
+	if _, err = tx.Exec("DELETE FROM assertion WHERE expires<=$1", time.Unix(now, 0)); err != nil {
 		return c, err
 	}
-	res, err := tx.Exec("INSERT INTO assertions VALUES($1,$2,$3) ON CONFLICT DO NOTHING", c.Issuer, c.ID, c.Expires)
+	res, err := tx.Exec("INSERT INTO assertion(issuer,jti,expires) VALUES($1,$2,$3) ON CONFLICT DO NOTHING", c.Issuer, c.ID, time.Unix(c.Expires, 0))
 	if err != nil {
 		return c, err
 	}

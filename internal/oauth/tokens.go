@@ -100,11 +100,11 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) grant(tx *sql.Tx, t, id, client string, f url.Values) (token.Claims, error) {
 	c := token.Claims{Tenant: t, Grant: id, Client: client}
-	err := tx.QueryRow(`SELECT g.resource,g.scope,coalesce(g.agent,m.user_id),g.auth_time
- FROM oauth_grants g JOIN memberships m ON m.tenant_id=g.tenant_id AND m.id=g.member_id
- LEFT JOIN agents a ON a.tenant_id=g.tenant_id AND a.id=g.agent
- WHERE g.tenant_id=$1 AND g.id=$2 AND g.client_id=$3 AND NOT g.revoked AND NOT m.revoked
- AND (g.agent IS NULL OR NOT a.revoked) FOR UPDATE OF g`, t, id, client).Scan(&c.Audience, &c.Scope, &c.Subject, &c.AuthTime)
+	err := tx.QueryRow(`SELECT g.resource,g.scope,coalesce('agt_'||g.agent,'usr_'||m.user_id),floor(extract(epoch FROM g.auth_time))::bigint
+ FROM oauth_grant g JOIN membership m ON m.tenant_id=g.tenant_id AND m.id=g.member_id
+ LEFT JOIN agent a ON a.tenant_id=g.tenant_id AND a.id=g.agent
+ WHERE g.tenant_id=$1 AND g.id=$2 AND coalesce('rc_'||g.client_id,g.external_client)=$3 AND g.revoked_at IS NULL AND m.revoked_at IS NULL
+ AND (g.agent IS NULL OR a.revoked_at IS NULL) FOR UPDATE OF g`, store.ID("ten_", t), store.ID("gr_", id), client).Scan(&c.Audience, &c.Scope, &c.Subject, &c.AuthTime)
 	if err != nil {
 		return c, err
 	}
@@ -130,7 +130,7 @@ func (s *Server) grant(tx *sql.Tx, t, id, client string, f url.Values) (token.Cl
 }
 
 func revoke(tx *sql.Tx, c token.Claims) error {
-	if _, err := tx.Exec("UPDATE oauth_grants SET revoked=true WHERE tenant_id=$1 AND id=$2", c.Tenant, c.Grant); err != nil {
+	if _, err := tx.Exec("UPDATE oauth_grant SET revoked_at=now(),updated_at=now() WHERE tenant_id=$1 AND id=$2 AND revoked_at IS NULL", store.ID("ten_", c.Tenant), store.ID("gr_", c.Grant)); err != nil {
 		return err
 	}
 	if err := store.Audit(tx, c.Tenant, c.Client, "replay", c.Grant); err != nil {
@@ -143,10 +143,10 @@ func revoke(tx *sql.Tx, c token.Claims) error {
 }
 
 func save(tx *sql.Tx, c token.Claims, raw string) error {
-	if _, err := tx.Exec("DELETE FROM oauth_tokens WHERE tenant_id=$1 AND expires<=now()", c.Tenant); err != nil {
+	if _, err := tx.Exec("DELETE FROM oauth_token WHERE tenant_id=$1 AND expires<=now()", store.ID("ten_", c.Tenant)); err != nil {
 		return err
 	}
-	_, err := tx.Exec("INSERT INTO oauth_tokens(tenant_id,hash,grant_id) VALUES($1,$2,$3)", c.Tenant, store.Hash(raw), c.Grant)
+	_, err := tx.Exec("INSERT INTO oauth_token(tenant_id,hash,grant_id) VALUES($1,$2,$3)", store.ID("ten_", c.Tenant), store.Hash(raw), store.ID("gr_", c.Grant))
 	return err
 }
 
@@ -157,7 +157,7 @@ func (s *Server) exchangeCode(tx *sql.Tx, id string, f url.Values) (token.Claims
 	t, h := store.Tenant(raw), store.Hash(raw)
 	var grant, uri, challenge string
 	var used bool
-	err := tx.QueryRow("SELECT grant_id,redirect_uri,challenge,used FROM oauth_codes WHERE tenant_id=$1 AND hash=$2 AND expires>now()", t, h).Scan(&grant, &uri, &challenge, &used)
+	err := tx.QueryRow("SELECT 'gr_'||grant_id,redirect_uri,challenge,used FROM oauth_code WHERE tenant_id=$1 AND hash=$2 AND expires>now()", store.ID("ten_", t), h).Scan(&grant, &uri, &challenge, &used)
 	if err != nil {
 		return token.Claims{}, "", err
 	}
@@ -173,7 +173,7 @@ func (s *Server) exchangeCode(tx *sql.Tx, id string, f url.Values) (token.Claims
 	if used {
 		return c, "", revoke(tx, c)
 	}
-	if _, err = tx.Exec("UPDATE oauth_codes SET used=true WHERE tenant_id=$1 AND hash=$2", t, h); err != nil {
+	if _, err = tx.Exec("UPDATE oauth_code SET used=true,updated_at=now() WHERE NOT used AND tenant_id=$1 AND hash=$2", store.ID("ten_", t), h); err != nil {
 		return c, "", err
 	}
 	next := store.Code(t)
@@ -192,8 +192,8 @@ func (s *Server) refresh(tx *sql.Tx, id string, f url.Values) (token.Claims, str
 	var grant string
 	var key []byte
 	var recent, expired bool
-	err := tx.QueryRow(`SELECT grant_id,retry_key,coalesce(used>=clock_timestamp()-interval '30 seconds',false),expires<=clock_timestamp()
- FROM oauth_tokens WHERE tenant_id=$1 AND hash=$2 FOR UPDATE`, t, h).Scan(&grant, &key, &recent, &expired)
+	err := tx.QueryRow(`SELECT 'gr_'||grant_id,retry_key,coalesce(used>=clock_timestamp()-interval '30 seconds',false),expires<=clock_timestamp()
+ FROM oauth_token WHERE tenant_id=$1 AND hash=$2 FOR UPDATE`, store.ID("ten_", t), h).Scan(&grant, &key, &recent, &expired)
 	if err != nil {
 		return token.Claims{}, "", err
 	}
@@ -204,7 +204,7 @@ func (s *Server) refresh(tx *sql.Tx, id string, f url.Values) (token.Claims, str
 	if key != nil {
 		next := successor(key, raw)
 		var unused bool
-		if err = tx.QueryRow("SELECT used IS NULL FROM oauth_tokens WHERE tenant_id=$1 AND hash=$2 AND grant_id=$3", t, store.Hash(next), grant).Scan(&unused); err != nil {
+		if err = tx.QueryRow("SELECT used IS NULL FROM oauth_token WHERE tenant_id=$1 AND hash=$2 AND grant_id=$3", store.ID("ten_", t), store.Hash(next), store.ID("gr_", grant)).Scan(&unused); err != nil {
 			return c, "", err
 		}
 		if recent && unused {
@@ -217,7 +217,7 @@ func (s *Server) refresh(tx *sql.Tx, id string, f url.Values) (token.Claims, str
 	}
 	key = make([]byte, 32)
 	rand.Read(key)
-	if _, err = tx.Exec("UPDATE oauth_tokens SET used=clock_timestamp(),retry_key=$3 WHERE tenant_id=$1 AND hash=$2", t, h, key); err != nil {
+	if _, err = tx.Exec("UPDATE oauth_token SET used=clock_timestamp(),retry_key=$3,updated_at=now() WHERE used IS NULL AND tenant_id=$1 AND hash=$2", store.ID("ten_", t), h, key); err != nil {
 		return c, "", err
 	}
 	next := successor(key, raw)

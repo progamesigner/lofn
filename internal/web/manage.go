@@ -1,7 +1,6 @@
 package web
 
 import (
-	"crypto/rand"
 	"database/sql"
 	"encoding/json"
 	"net/http"
@@ -20,7 +19,7 @@ type Member struct {
 
 func Membership(tx *sql.Tx, tenant, user string) (Member, error) {
 	m := Member{Tenant: tenant}
-	err := tx.QueryRow("SELECT id,role='owner' FROM memberships WHERE tenant_id=$1 AND user_id=$2 AND NOT revoked", tenant, user).Scan(&m.ID, &m.Owner)
+	err := tx.QueryRow("SELECT id,role='owner' FROM membership WHERE tenant_id=$1 AND user_id=$2 AND revoked_at IS NULL", store.ID("ten_", tenant), store.ID("usr_", user)).Scan(&m.ID, &m.Owner)
 	return m, err
 }
 
@@ -42,27 +41,26 @@ func list(tx *sql.Tx, q string, args ...any) ([]Item, error) {
 }
 
 func Tenants(tx *sql.Tx, id string) ([]Item, error) {
-	return list(tx, "SELECT t.id,t.name FROM tenants t JOIN memberships m ON m.tenant_id=t.id WHERE m.user_id=$1 AND NOT m.revoked ORDER BY name", id)
+	return list(tx, "SELECT 'ten_'||t.id,t.name FROM tenant t JOIN membership m ON m.tenant_id=t.id WHERE m.user_id=$1 AND m.revoked_at IS NULL ORDER BY name", store.ID("usr_", id))
 }
 
 func (m Member) Agents(tx *sql.Tx) ([]Item, error) {
-	return list(tx, "SELECT id,name FROM agents WHERE tenant_id=$1 AND NOT revoked AND (creator=$2 OR $3)", m.Tenant, m.ID, m.Owner)
+	return list(tx, "SELECT 'agt_'||id,name FROM agent WHERE tenant_id=$1 AND revoked_at IS NULL AND (creator=$2 OR $3)", store.ID("ten_", m.Tenant), store.ID("", m.ID), m.Owner)
 }
 
 func (m Member) machines(tx *sql.Tx) ([]Item, error) {
-	return list(tx, "SELECT id,name FROM instances WHERE tenant_id=$1 AND NOT revoked AND (creator=$2 OR $3)", m.Tenant, m.ID, m.Owner)
+	return list(tx, "SELECT 'ins_'||id,name FROM instance WHERE tenant_id=$1 AND revoked_at IS NULL AND (creator=$2 OR $3)", store.ID("ten_", m.Tenant), store.ID("", m.ID), m.Owner)
 }
 
 func (m Member) Agent(tx *sql.Tx, id, name string) (string, error) {
 	if id != "" {
-		err := tx.QueryRow("SELECT id FROM agents WHERE tenant_id=$1 AND id=$2 AND NOT revoked AND (creator=$3 OR $4)", m.Tenant, id, m.ID, m.Owner).Scan(&id)
+		err := tx.QueryRow("SELECT 'agt_'||id FROM agent WHERE tenant_id=$1 AND id=$2 AND revoked_at IS NULL AND (creator=$3 OR $4)", store.ID("ten_", m.Tenant), store.ID("agt_", id), m.ID, m.Owner).Scan(&id)
 		return id, err
 	}
 	if strings.TrimSpace(name) == "" {
 		return "", sql.ErrNoRows
 	}
-	id = "agt_" + rand.Text()
-	if _, err := tx.Exec("INSERT INTO agents(tenant_id,id,creator,name) VALUES($1,$2,$3,$4)", m.Tenant, id, m.ID, name); err != nil {
+	if err := tx.QueryRow("INSERT INTO agent(tenant_id,creator,name) VALUES($1,$2,$3) RETURNING 'agt_'||id", store.ID("ten_", m.Tenant), m.ID, name).Scan(&id); err != nil {
 		return "", err
 	}
 	return id, store.AuditMember(tx, m.Tenant, m.ID, "agent", id)
@@ -94,11 +92,11 @@ func (s *Server) home(w http.ResponseWriter, r *http.Request, tx *sql.Tx, u Sess
 		if err != nil {
 			return err
 		}
-		v.Keys, err = list(tx, "SELECT encode(id,'hex'),name||' · '||last_used::text FROM passkeys WHERE user_id=$1", u.User)
+		v.Keys, err = list(tx, "SELECT encode(credential_id,'hex'),name||' · '||last_used::text FROM passkey WHERE user_id=$1", store.ID("usr_", u.User))
 		if err != nil {
 			return err
 		}
-		v.Devices, err = list(tx, "SELECT id,verified::text FROM sessions WHERE user_id=$1 AND expires>now()", u.User)
+		v.Devices, err = list(tx, "SELECT id,verified::text FROM session WHERE user_id=$1 AND expires>now()", store.ID("usr_", u.User))
 		if err != nil {
 			return err
 		}
@@ -114,11 +112,11 @@ func (s *Server) home(w http.ResponseWriter, r *http.Request, tx *sql.Tx, u Sess
 				}
 				m = Member{Tenant: t, ID: v.Remove}
 			} else {
-				v.Members, err = list(tx, `SELECT m.id,u.name||' · '||m.role FROM memberships m JOIN users u ON u.id=m.user_id WHERE m.tenant_id=$1 AND NOT revoked`, t)
+				v.Members, err = list(tx, `SELECT m.id,u.name||' · '||m.role FROM membership m JOIN "user" u ON u.id=m.user_id WHERE m.tenant_id=$1 AND revoked_at IS NULL`, store.ID("ten_", t))
 				if err != nil {
 					return err
 				}
-				v.Grants, err = list(tx, `SELECT g.id,g.client_name||' · '||resource FROM oauth_grants g LEFT JOIN agents a ON a.tenant_id=g.tenant_id AND a.id=g.agent WHERE g.tenant_id=$1 AND NOT g.revoked AND (g.member_id=$2 OR a.creator=$2 OR $3)`, t, m.ID, m.Owner)
+				v.Grants, err = list(tx, `SELECT 'gr_'||g.id,g.client_name||' · '||resource FROM oauth_grant g LEFT JOIN agent a ON a.tenant_id=g.tenant_id AND a.id=g.agent WHERE g.tenant_id=$1 AND g.revoked_at IS NULL AND (g.member_id=$2 OR a.creator=$2 OR $3)`, store.ID("ten_", t), m.ID, m.Owner)
 				if err != nil {
 					return err
 				}
@@ -168,25 +166,25 @@ func (s *Server) manage(w http.ResponseWriter, r *http.Request, tx *sql.Tx, u Se
 	switch action {
 	case "device":
 		t = ""
-		err = change(tx, "DELETE FROM sessions WHERE user_id=$1 AND id=$2", u.User, id)
+		err = change(tx, "DELETE FROM session WHERE user_id=$1 AND id=$2", store.ID("usr_", u.User), store.ID("", id))
 	case "passkey":
 		t = ""
-		err = change(tx, "DELETE FROM passkeys WHERE user_id=$1 AND encode(id,'hex')=$2 AND (SELECT count(*) FROM passkeys WHERE user_id=$1)>1", u.User, id)
+		err = change(tx, "DELETE FROM passkey WHERE user_id=$1 AND encode(credential_id,'hex')=$2 AND (SELECT count(*) FROM passkey WHERE user_id=$1)>1", store.ID("usr_", u.User), id)
 		id = u.User
 	case "tenant":
 		if name == "" {
 			return sql.ErrNoRows
 		}
-		t = "ten_" + rand.Text()
-		id = t
-		if _, err = tx.Exec("INSERT INTO tenants VALUES($1,$2)", t, name); err == nil {
-			_, err = tx.Exec("INSERT INTO memberships(tenant_id,id,user_id,role) VALUES($1,$2,$3,'owner')", t, rand.Text(), u.User)
+		if err = tx.QueryRow("INSERT INTO tenant(name) VALUES($1) RETURNING 'ten_'||id", name).Scan(&t); err == nil {
+			id = t
+			_, err = tx.Exec("INSERT INTO membership(tenant_id,user_id,role) VALUES($1,$2,'owner')", store.ID("ten_", t), store.ID("usr_", u.User))
 		}
 	default:
 		m, e := Membership(tx, t, u.User)
 		if e != nil {
 			return e
 		}
+		tenant := store.ID("ten_", t)
 		switch action {
 		case "invite":
 			if !m.Owner {
@@ -212,39 +210,39 @@ func (s *Server) manage(w http.ResponseWriter, r *http.Request, tx *sql.Tx, u Se
 			}
 			result = store.Code(t)
 			id = m.ID
-			if _, err = tx.Exec("DELETE FROM enrollment_codes WHERE tenant_id=$1 AND expires<=now()", t); err != nil {
+			if _, err = tx.Exec("DELETE FROM enrollment_code WHERE tenant_id=$1 AND expires<=now()", tenant); err != nil {
 				return err
 			}
-			_, err = tx.Exec("INSERT INTO enrollment_codes(tenant_id,hash,creator,name,services) VALUES($1,$2,$3,$4,$5)", t, store.Hash(result), m.ID, name, data)
+			_, err = tx.Exec("INSERT INTO enrollment_code(tenant_id,hash,creator,name,services) VALUES($1,$2,$3,$4,$5)", tenant, store.Hash(result), m.ID, name, data)
 		case "revoke-agent", "machine":
-			table := "agents"
+			table, prefix := "agent", "agt_"
 			if action == "machine" {
-				table = "instances"
+				table, prefix = "instance", "ins_"
 			}
-			err = change(tx, "UPDATE "+table+" SET revoked=true WHERE tenant_id=$1 AND id=$2 AND NOT revoked AND (creator=$3 OR $4)", t, id, m.ID, m.Owner)
+			err = change(tx, "UPDATE "+table+" SET revoked_at=now(),updated_at=now() WHERE tenant_id=$1 AND id=$2 AND revoked_at IS NULL AND (creator=$3 OR $4)", tenant, store.ID(prefix, id), m.ID, m.Owner)
 			if err == nil && action == "revoke-agent" {
-				_, err = tx.Exec("UPDATE oauth_grants SET revoked=true WHERE tenant_id=$1 AND agent=$2", t, id)
+				_, err = tx.Exec("UPDATE oauth_grant SET revoked_at=now(),updated_at=now() WHERE tenant_id=$1 AND agent=$2 AND revoked_at IS NULL", tenant, store.ID("agt_", id))
 			}
 		case "grant":
-			err = change(tx, `UPDATE oauth_grants SET revoked=true WHERE tenant_id=$1 AND id=$2 AND NOT revoked AND (member_id=$3 OR $4 OR agent IN (SELECT id FROM agents WHERE tenant_id=$1 AND creator=$3))`, t, id, m.ID, m.Owner)
+			err = change(tx, `UPDATE oauth_grant SET revoked_at=now(),updated_at=now() WHERE tenant_id=$1 AND id=$2 AND revoked_at IS NULL AND (member_id=$3 OR $4 OR agent IN (SELECT id FROM agent WHERE tenant_id=$1 AND creator=$3))`, tenant, store.ID("gr_", id), m.ID, m.Owner)
 		case "promote", "demote", "remove":
 			if !m.Owner {
 				return sql.ErrNoRows
 			}
 			if action == "promote" {
-				err = change(tx, "UPDATE memberships SET role='owner' WHERE tenant_id=$1 AND id=$2 AND NOT revoked", t, id)
+				err = change(tx, "UPDATE membership SET role='owner',updated_at=now() WHERE tenant_id=$1 AND id=$2 AND revoked_at IS NULL", tenant, store.ID("", id))
 				break
 			}
-			err = change(tx, `UPDATE memberships SET role='member',revoked=$3 WHERE tenant_id=$1 AND id=$2 AND NOT revoked AND (role!='owner' OR EXISTS(SELECT FROM memberships WHERE tenant_id=$1 AND id!=$2 AND role='owner' AND NOT revoked))`, t, id, action == "remove")
+			err = change(tx, `UPDATE membership SET role='member',revoked_at=CASE WHEN $3 THEN now() END,updated_at=now() WHERE tenant_id=$1 AND id=$2 AND revoked_at IS NULL AND (role!='owner' OR EXISTS(SELECT FROM membership WHERE tenant_id=$1 AND id!=$2 AND role='owner' AND revoked_at IS NULL))`, tenant, store.ID("", id), action == "remove")
 			if err == nil && action == "remove" {
 				for _, q := range []string{
-					"UPDATE agents SET revoked=true WHERE tenant_id=$1 AND creator=$2",
-					"UPDATE instances SET revoked=true WHERE tenant_id=$1 AND creator=$2",
-					"DELETE FROM enrollment_codes WHERE tenant_id=$1 AND creator=$2",
-					"DELETE FROM invites WHERE tenant_id=$1 AND creator=$2",
-					"UPDATE oauth_grants SET revoked=true WHERE tenant_id=$1 AND (member_id=$2 OR agent IN (SELECT id FROM agents WHERE tenant_id=$1 AND creator=$2))",
+					"UPDATE agent SET revoked_at=now(),updated_at=now() WHERE revoked_at IS NULL AND tenant_id=$1 AND creator=$2",
+					"UPDATE instance SET revoked_at=now(),updated_at=now() WHERE revoked_at IS NULL AND tenant_id=$1 AND creator=$2",
+					"DELETE FROM enrollment_code WHERE tenant_id=$1 AND creator=$2",
+					"DELETE FROM invite WHERE tenant_id=$1 AND creator=$2",
+					"UPDATE oauth_grant SET revoked_at=now(),updated_at=now() WHERE revoked_at IS NULL AND tenant_id=$1 AND (member_id=$2 OR agent IN (SELECT id FROM agent WHERE tenant_id=$1 AND creator=$2))",
 				} {
-					if _, err = tx.Exec(q, t, id); err != nil {
+					if _, err = tx.Exec(q, tenant, id); err != nil {
 						return err
 					}
 				}

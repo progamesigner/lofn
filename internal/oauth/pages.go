@@ -25,7 +25,7 @@ type Request struct {
 func request(tx *sql.Tx, id string) (Request, error) {
 	var data []byte
 	var req Request
-	err := tx.QueryRow("SELECT data FROM oauth_requests WHERE id=$1 AND expires>now()", id).Scan(&data)
+	err := tx.QueryRow("SELECT data FROM oauth_request WHERE id=$1 AND expires>now()", store.ID("ar_", id)).Scan(&data)
 	if err != nil {
 		return req, err
 	}
@@ -79,7 +79,7 @@ func (s *Server) consent(w http.ResponseWriter, r *http.Request, tx *sql.Tx, u w
 	if u.User == "" || (!req.First && !u.Fresh()) {
 		return sql.ErrNoRows
 	}
-	if _, err = tx.Exec("DELETE FROM oauth_requests WHERE id=$1", id); err != nil {
+	if _, err = tx.Exec("DELETE FROM oauth_request WHERE id=$1", store.ID("ar_", id)); err != nil {
 		return err
 	}
 	if f("action") == "deny" {
@@ -103,21 +103,25 @@ func (s *Server) consent(w http.ResponseWriter, r *http.Request, tx *sql.Tx, u w
 			return err
 		}
 	}
-	grant, code := random("gr_", 18), store.Code(t)
-	if _, err = tx.Exec(`INSERT INTO oauth_grants(tenant_id,id,member_id,agent,client_id,client_name,resource,scope,auth_time)
- VALUES($1,$2,$3,NULLIF($4,''),$5,$6,$7,$8,$9)`, t, grant, m.ID, agent, req.ClientID, req.ClientName, req.Resource, req.Scope, u.Verified.Unix()); err != nil {
-		return err
-	}
-	if _, err = tx.Exec("DELETE FROM oauth_codes WHERE tenant_id=$1 AND expires<=now()", t); err != nil {
-		return err
-	}
-	if _, err = tx.Exec("INSERT INTO oauth_codes(tenant_id,hash,grant_id,redirect_uri,challenge) VALUES($1,$2,$3,$4,$5)", t, store.Hash(code), grant, req.Redirect, req.Challenge); err != nil {
-		return err
-	}
+	client := store.ID("rc_", req.ClientID)
 	if strings.HasPrefix(req.ClientID, "rc_") {
-		if _, err = tx.Exec("UPDATE oauth_clients SET connected=true WHERE id=$1", req.ClientID); err != nil {
+		if err = tx.QueryRow("SELECT 1 FROM oauth_client WHERE id=$1", client).Scan(new(int)); err != nil {
 			return err
 		}
+	}
+	var grant string
+	tenant := store.ID("ten_", t)
+	if err = tx.QueryRow(`INSERT INTO oauth_grant(tenant_id,member_id,agent,client_id,external_client,client_name,resource,scope,auth_time)
+ VALUES($1,$2,$3,$4,CASE WHEN $4::uuid IS NULL THEN $5::text END,$6,$7,$8,$9) RETURNING 'gr_'||id`,
+		tenant, m.ID, store.ID("agt_", agent), client, req.ClientID, req.ClientName, req.Resource, req.Scope, u.Verified).Scan(&grant); err != nil {
+		return err
+	}
+	code := store.Code(t)
+	if _, err = tx.Exec("DELETE FROM oauth_code WHERE tenant_id=$1 AND expires<=now()", tenant); err != nil {
+		return err
+	}
+	if _, err = tx.Exec("INSERT INTO oauth_code(tenant_id,hash,grant_id,redirect_uri,challenge) VALUES($1,$2,$3,$4,$5)", tenant, store.Hash(code), store.ID("gr_", grant), req.Redirect, req.Challenge); err != nil {
+		return err
 	}
 	if err = store.Audit(tx, t, u.User, "connect", grant); err != nil {
 		return err
