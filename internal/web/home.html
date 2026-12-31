@@ -33,7 +33,10 @@
 {{range $.Agents}}<form method="post">{{.Name}}<input type="hidden" name="tenant" value="{{$.Member.Tenant}}"><input type="hidden" name="id" value="{{.ID}}"><button name="action" value="revoke-agent">Revoke</button></form>{{end}}
 <form method="post"><input type="hidden" name="tenant" value="{{.}}"><input name="name" required placeholder="Agent name"><button name="action" value="agent">Create agent</button></form>
 <h2>Machines</h2>
-{{range $.Machines}}<form method="post">{{.Name}}<input type="hidden" name="tenant" value="{{$.Member.Tenant}}"><input type="hidden" name="id" value="{{.ID}}"><button name="action" value="machine">Revoke</button></form>{{end}}
+{{range $.Machines}}<form method="post">{{.Name}}<input type="hidden" name="tenant" value="{{$.Member.Tenant}}"><input type="hidden" name="id" value="{{.ID}}">
+{{if $.Member.Owner}}{{$machine := .}}{{range $.Services}}<label><input type="checkbox" name="service" value="{{.}}"{{if $machine.Allows .}} checked{{end}}>{{.}}</label>{{end}}
+<button name="action" value="services">Save services</button>{{end}}
+<button name="action" value="machine">Revoke</button></form>{{end}}
 <form method="post"><input type="hidden" name="tenant" value="{{.}}"><input name="name" required placeholder="Machine name">
 {{range $.Services}}<label><input type="checkbox" name="service" value="{{.}}">{{.}}</label>{{end}}<button name="action" value="enroll">Get enrollment code</button></form>
 <h2>Connections</h2>

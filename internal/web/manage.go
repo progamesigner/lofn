@@ -48,8 +48,32 @@ func (m Member) Agents(tx *sql.Tx) ([]Item, error) {
 	return list(tx, "SELECT 'agt_'||id,name FROM agent WHERE tenant_id=$1 AND revoked_at IS NULL AND (creator=$2 OR $3)", store.ID("ten_", m.Tenant), store.ID("", m.ID), m.Owner)
 }
 
-func (m Member) machines(tx *sql.Tx) ([]Item, error) {
-	return list(tx, "SELECT 'ins_'||id,name FROM instance WHERE tenant_id=$1 AND revoked_at IS NULL AND (creator=$2 OR $3)", store.ID("ten_", m.Tenant), store.ID("", m.ID), m.Owner)
+type machine struct {
+	Item
+	Services []string
+}
+
+func (m machine) Allows(service string) bool { return slices.Contains(m.Services, service) }
+
+func (m Member) machines(tx *sql.Tx) ([]machine, error) {
+	rows, err := tx.Query("SELECT 'ins_'||id,name,services FROM instance WHERE tenant_id=$1 AND revoked_at IS NULL AND (creator=$2 OR $3)", store.ID("ten_", m.Tenant), store.ID("", m.ID), m.Owner)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var machines []machine
+	for rows.Next() {
+		var item machine
+		var data []byte
+		if err := rows.Scan(&item.ID, &item.Name, &data); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(data, &item.Services); err != nil {
+			return nil, err
+		}
+		machines = append(machines, item)
+	}
+	return machines, rows.Err()
 }
 
 func (m Member) Agent(tx *sql.Tx, id, name string) (string, error) {
@@ -68,11 +92,12 @@ func (m Member) Agent(tx *sql.Tx, id, name string) (string, error) {
 
 type view struct {
 	Session
-	Member                                                    Member
-	Services                                                  []string
-	Tenants, Keys, Devices, Agents, Machines, Members, Grants []Item
-	Code, Result, Remove, Return                              string
-	Recover, Join                                             bool
+	Member                                          Member
+	Services                                        []string
+	Tenants, Keys, Devices, Agents, Members, Grants []Item
+	Machines                                        []machine
+	Code, Result, Remove, Return                    string
+	Recover, Join                                   bool
 }
 
 func (s *Server) home(w http.ResponseWriter, r *http.Request, tx *sql.Tx, u Session) error {
@@ -158,7 +183,7 @@ func (s *Server) manage(w http.ResponseWriter, r *http.Request, tx *sql.Tx, u Se
 	}
 	f := r.PostFormValue
 	action, id, t, name := f("action"), f("id"), f("tenant"), strings.TrimSpace(f("name"))
-	if !u.Fresh() && slices.Contains([]string{"invite", "enroll", "agent", "passkey", "promote"}, action) {
+	if !u.Fresh() && slices.Contains([]string{"invite", "enroll", "services", "agent", "passkey", "promote"}, action) {
 		return sql.ErrNoRows
 	}
 	var result string
@@ -194,9 +219,9 @@ func (s *Server) manage(w http.ResponseWriter, r *http.Request, tx *sql.Tx, u Se
 			result = s.Issuer + "/invite?code=" + result
 		case "agent":
 			_, err = m.Agent(tx, "", name)
-		case "enroll":
+		case "enroll", "services":
 			services := r.PostForm["service"]
-			if len(services) == 0 || name == "" {
+			if len(services) == 0 || action == "enroll" && name == "" || action == "services" && !m.Owner {
 				return sql.ErrNoRows
 			}
 			for _, svc := range services {
@@ -207,6 +232,10 @@ func (s *Server) manage(w http.ResponseWriter, r *http.Request, tx *sql.Tx, u Se
 			data, e := json.Marshal(services)
 			if e != nil {
 				return e
+			}
+			if action == "services" {
+				err = change(tx, "UPDATE instance SET services=$1,updated_at=now() WHERE tenant_id=$2 AND id=$3 AND revoked_at IS NULL", data, tenant, store.ID("ins_", id))
+				break
 			}
 			result = store.Code(t)
 			id = m.ID

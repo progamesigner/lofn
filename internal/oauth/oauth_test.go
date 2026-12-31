@@ -397,6 +397,31 @@ func (p *pair) join(owner, member person, tenant string) string {
 	return id
 }
 
+func TestMachineServices(t *testing.T) {
+	p := setup(t)
+	owner, member := p.user(), p.user()
+	tenant := p.tenant(owner)
+	otherTenant := p.tenant(member)
+	p.join(owner, member, tenant)
+	id, k := p.machine(member, tenant)
+	request := func(status int) *response {
+		return expect(t, call(p.b, "/oauth/token", assertion(t, id, tenant, k)), status)
+	}
+	raw := field(t, request(200), "access_token")
+	f := action(otherTenant, "services", id)
+	f.Set("service", other)
+	expect(t, call(p.a, "/", f, member.cookie), 403)
+	f.Set("tenant", tenant)
+	expect(t, call(p.a, "/", f, member.cookie), 403)
+	p.active(raw, service, true)
+	expect(t, call(p.a, "/", f, owner.cookie), 303)
+	p.active(raw, service, false)
+	request(401)
+	f.Add("service", service)
+	expect(t, call(p.a, "/", f, owner.cookie), 303)
+	p.active(field(t, request(200), "access_token"), service, true)
+}
+
 func TestRevocationImmediatelyStopsExchangeAndIntrospection(t *testing.T) {
 	p := setup(t)
 	u := p.user()
@@ -594,6 +619,9 @@ func TestRecoveryAndSecurityChecks(t *testing.T) {
 	expect(t, w, 403)
 	_, e := p.db.Exec("UPDATE session SET verified=now()-interval '6 minutes' WHERE user_id=$1", store.ID("usr_", u.id))
 	check(t, e)
+	edit := action(tenant, "services", id)
+	edit.Set("service", other)
+	expect(t, call(p.a, "/", edit, u.cookie), 403)
 	for _, op := range []string{"invite", "agent", "enroll", "promote"} {
 		f := action(tenant, op, mid)
 		f.Set("name", "test")
