@@ -147,11 +147,8 @@ func post(endpoint, contentType string, body io.Reader, out any) error {
 }
 func enroll(path string) error {
 	issuer := os.Getenv("LOFN_ISSUER")
-	if issuer == "" {
-		issuer = "https://auth.progamesigner.app"
-	}
 	if !strings.HasPrefix(issuer, "https://") {
-		return errors.New("expected HTTPS issuer")
+		return errors.New("set LOFN_ISSUER to Lofn's HTTPS origin")
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err

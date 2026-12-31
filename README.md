@@ -26,9 +26,9 @@ variables on each replica. Use the same database and keys on both.
 
 ```json
 {
-  "issuer": "https://auth.progamesigner.app",
+  "issuer": "https://auth.example.org",
   "services": {
-    "https://hub.progamesigner.app/mcp": {
+    "https://hub.example.org/mcp": {
       "scopes": ["read", "write"],
       "key": {"kty": "EC", "crv": "P-256", "x": "...", "y": "..."}
     }
@@ -51,13 +51,13 @@ first-party app connections. Agents and machines stay connected.
 ## Enroll a machine
 
 Choose a tenant, name the machine and select its services. Run `lofn enroll`
-on the machine and paste the code within ten minutes. Set `LOFN_ISSUER` first
-if the origin differs from `https://auth.progamesigner.app`. The private key
+on the machine and paste the code within ten minutes. Set `LOFN_ISSUER` to
+Lofn's origin first, such as `https://auth.example.org`. The private key
 stays in `lofn/machine.json` under the OS user config directory.
 Set `LOFN_MACHINE_FILE` to use a different file for both enrollment and token requests.
 
 ```sh
-lofn token https://hub.progamesigner.app/mcp
+lofn token https://hub.example.org/mcp
 ```
 
 ## Connect an app
