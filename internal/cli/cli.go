@@ -32,6 +32,9 @@ func Run(args []string, version string) error {
 		return usage
 	}
 	switch args[0] {
+	case "--help":
+		_, err := fmt.Println(usage)
+		return err
 	case "version":
 		fmt.Println(version)
 		return nil
@@ -125,6 +128,10 @@ type machine struct {
 	ID     string          `json:"client_id"`
 }
 
+type statusError int
+
+func (s statusError) Error() string { return fmt.Sprintf("%d %s", int(s), http.StatusText(int(s))) }
+
 func post(endpoint, contentType string, body io.Reader, out any) error {
 	client := http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	res, err := client.Post(endpoint, contentType, body)
@@ -133,7 +140,7 @@ func post(endpoint, contentType string, body io.Reader, out any) error {
 	}
 	defer res.Body.Close()
 	if res.StatusCode/100 != 2 {
-		return errors.New(res.Status)
+		return statusError(res.StatusCode)
 	}
 	return json.NewDecoder(res.Body).Decode(out)
 }
@@ -169,6 +176,9 @@ func enroll(path string) error {
 	}
 	var m machine
 	if err = post(issuer+"/v1/enroll", "application/json", bytes.NewReader(data), &m); err != nil {
+		if err == statusError(400) {
+			return fmt.Errorf("%w: the enrollment code may have expired or been used; create a new one in Lofn", err)
+		}
 		return err
 	}
 	m.Issuer, m.Key = issuer, key
@@ -196,6 +206,9 @@ func access(path, resource string) error {
 		Access string `json:"access_token"`
 	}
 	if err = post(m.Issuer+"/oauth/token", "application/x-www-form-urlencoded", strings.NewReader(f.Encode()), &result); err != nil {
+		if err == statusError(401) {
+			return fmt.Errorf("%w: in Lofn, check that this machine is not revoked and that %s is selected for it", err, resource)
+		}
 		return err
 	}
 	fmt.Println(result.Access)

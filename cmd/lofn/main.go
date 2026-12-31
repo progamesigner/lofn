@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 
@@ -18,7 +19,11 @@ func main() {
 		if _, ok := errors.AsType[*pgconn.ParseConfigError](err); ok {
 			err = errors.New("cannot parse database_url")
 		}
-		slog.Error("lofn failed", "error", err)
+		if len(os.Args) > 1 && os.Args[1] == "serve" {
+			slog.Error("lofn failed", "error", err)
+		} else {
+			fmt.Fprintln(os.Stderr, "lofn:", err)
+		}
 		os.Exit(1)
 	}
 }

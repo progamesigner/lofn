@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"slices"
@@ -87,7 +88,8 @@ func (s *Server) Routes(mux *http.ServeMux) {
 	s.web.Routes(mux)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(200) })
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
-		if s.db.PingContext(r.Context()) != nil {
+		if err := s.db.PingContext(r.Context()); err != nil {
+			slog.Error("ping database", "error", err)
 			w.WriteHeader(503)
 		}
 	})
