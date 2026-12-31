@@ -32,14 +32,14 @@ const (
 )
 
 type Service struct {
-	Scopes []string        `json:"scopes"`
-	Key    jose.JSONWebKey `json:"key"`
+	Scopes []string
+	Key    jose.JSONWebKey
 }
 
 type Config struct {
-	Issuer   string             `json:"issuer"`
-	Services map[string]Service `json:"services"`
-	Apps     map[string]Client  `json:"apps"`
+	Issuer   string
+	Services map[string]Service
+	Apps     map[string]Client
 }
 
 type Server struct {
