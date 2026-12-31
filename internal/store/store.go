@@ -8,11 +8,15 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
+	"os"
 	"strings"
+	"time"
 
 	pg "github.com/go-jet/jet/v2/postgres"
 	"github.com/google/uuid"
-	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/progamesigner/lofn/internal/db/lofn/public/table"
 )
 
@@ -36,14 +40,45 @@ func Ref(prefix, value string) pg.StringExpression {
 	return pg.UUID(id)
 }
 
+const silence = 10 * time.Second
+
+// conn fails when PostgreSQL stays silent, whichever query is waiting; a long reply keeps it alive.
+type conn struct{ net.Conn }
+
+func (c conn) Read(b []byte) (int, error) {
+	_ = c.SetReadDeadline(time.Now().Add(silence))
+	n, err := c.Conn.Read(b)
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		_ = c.Close() // pgx may read again, which would start another wait
+	}
+	return n, err
+}
+
+func (c conn) Write(b []byte) (int, error) {
+	_ = c.SetWriteDeadline(time.Now().Add(silence))
+	return c.Conn.Write(b)
+}
+
 func Open(ctx context.Context, dsn string) (*sql.DB, error) {
 	if dsn == "" {
 		return nil, errors.New("database URL is required")
 	}
-	db, err := sql.Open("pgx", dsn)
+	cfg, err := pgx.ParseConfig(dsn)
 	if err != nil {
 		return nil, err
 	}
+	// A vanished replica must lose its lock before callers give up at 5s.
+	if _, ok := cfg.RuntimeParams["idle_in_transaction_session_timeout"]; !ok {
+		cfg.RuntimeParams["idle_in_transaction_session_timeout"] = "3s"
+	}
+	cfg.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c, err := (&net.Dialer{Timeout: silence}).DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		return conn{c}, nil
+	}
+	db := stdlib.OpenDB(*cfg)
 	db.SetMaxOpenConns(10)
 	var version int
 	v := table.SchemaVersion

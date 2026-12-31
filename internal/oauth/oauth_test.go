@@ -819,6 +819,18 @@ func TestAssertionsUseDatabaseClock(t *testing.T) {
 	expect(t, call(p.a, "/oauth/introspect", f), 200)
 }
 
+func TestReadinessHasDeadline(t *testing.T) {
+	p := setup(t)
+	p.one.db.SetMaxOpenConns(1)
+	c, e := p.one.db.Conn(t.Context())
+	check(t, e)
+	defer time.AfterFunc(8*time.Second, func() { c.Close() }).Stop()
+	expect(t, call(p.a, "/healthz", nil), 200)
+	expect(t, call(p.a, "/readyz", nil), 503)
+	check(t, c.Close())
+	expect(t, call(p.a, "/readyz", nil), 200)
+}
+
 func TestMetadataFetchedOnlyAtAuthorization(t *testing.T) {
 	p := setup(t)
 	u := p.user()
