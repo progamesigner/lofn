@@ -90,7 +90,7 @@ func (s *Server) consent(w http.ResponseWriter, r *http.Request, tx *sql.Tx, u w
 		if err = tx.Commit(); err != nil {
 			return err
 		}
-		http.Redirect(w, r, errorRedirect(req.Redirect, req.State, s.cfg.Issuer, "access_denied", "declined"), 303)
+		http.Redirect(w, r, s.callback(req.Redirect, req.State, map[string]string{"error": "access_denied", "error_description": "declined"}), 303)
 		return nil
 	}
 	if f("action") != "approve" {
@@ -140,17 +140,6 @@ func (s *Server) consent(w http.ResponseWriter, r *http.Request, tx *sql.Tx, u w
 	if err = tx.Commit(); err != nil {
 		return err
 	}
-	target, err := url.Parse(req.Redirect)
-	if err != nil {
-		return err
-	}
-	q := target.Query()
-	q.Set("code", code)
-	q.Set("iss", s.cfg.Issuer)
-	if req.State != "" {
-		q.Set("state", req.State)
-	}
-	target.RawQuery = q.Encode()
-	http.Redirect(w, r, target.String(), 303)
+	http.Redirect(w, r, s.callback(req.Redirect, req.State, map[string]string{"code": code}), 303)
 	return nil
 }

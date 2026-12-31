@@ -129,12 +129,16 @@ func (s *Server) grant(tx *sql.Tx, t, id, client string, f url.Values) (token.Cl
 	if f.Has("resource") && (len(f["resource"]) != 1 || f.Get("resource") != c.Audience) {
 		return c, sql.ErrNoRows
 	}
+	return c, s.checkScope(c)
+}
+
+func (s *Server) checkScope(c token.Claims) error {
 	for _, v := range strings.Fields(c.Scope) {
 		if !slices.Contains(s.cfg.Services[c.Audience].Scopes, v) {
-			return c, sql.ErrNoRows
+			return sql.ErrNoRows
 		}
 	}
-	return c, nil
+	return nil
 }
 
 func revoke(tx *sql.Tx, c token.Claims) error {

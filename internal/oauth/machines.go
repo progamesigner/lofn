@@ -155,6 +155,9 @@ func (s *Server) introspect(w http.ResponseWriter, r *http.Request) {
 	if verify == nil {
 		if c.Kind == "instance" {
 			_, name, err = instance(tx, c.Tenant, c.Subject, a.Issuer)
+			if err == nil {
+				err = s.checkScope(c)
+			}
 		} else {
 			var g token.Claims
 			g, err = s.grant(tx, c.Tenant, c.Grant, c.Client, url.Values{"resource": {a.Issuer}})

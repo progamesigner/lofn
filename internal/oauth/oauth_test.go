@@ -428,7 +428,10 @@ func TestMachineServices(t *testing.T) {
 	request(401)
 	f.Add("service", service)
 	expect(t, call(p.a, "/", f, owner.cookie), 303)
-	p.active(field(t, request(200), "access_token"), service, true)
+	raw = field(t, request(200), "access_token")
+	p.active(raw, service, true)
+	p.two.cfg.Services[service] = Service{[]string{"read"}, p.two.cfg.Services[service].Key}
+	p.active(raw, service, false)
 }
 
 func TestRevocationImmediatelyStopsExchangeAndIntrospection(t *testing.T) {

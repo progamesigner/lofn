@@ -1,6 +1,7 @@
 package oauth
 
 import (
+	"cmp"
 	"crypto/rand"
 	"database/sql"
 	"encoding/base64"
@@ -14,7 +15,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	pg "github.com/go-jet/jet/v2/postgres"
 	jose "github.com/go-jose/go-jose/v4"
@@ -74,7 +74,7 @@ func New(db *sql.DB, cfg Config, keys jose.JSONWebKeySet) (*Server, error) {
 		services = append(services, id)
 	}
 	for id, c := range cfg.Apps {
-		if id == "" || strings.HasPrefix(id, "rc_") || strings.Contains(id, ":") || len(c.RedirectURIs) == 0 || slices.ContainsFunc(c.RedirectURIs, func(uri string) bool { return !validRedirect(uri) }) {
+		if id == "" || strings.HasPrefix(id, "rc_") || strings.Contains(id, ":") || !validRedirects(c.RedirectURIs) {
 			return nil, errors.New("invalid first-party app")
 		}
 	}
@@ -113,12 +113,6 @@ type Client struct {
 	secretHash   string
 }
 
-func random(prefix string, n int) string {
-	b := make([]byte, n)
-	_, _ = rand.Read(b)
-	return prefix + base64.RawURLEncoding.EncodeToString(b)
-}
-
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
@@ -129,11 +123,7 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 func (s *Server) serverMetadata(w http.ResponseWriter, r *http.Request) {
 	var scopes []string
 	for _, svc := range s.cfg.Services {
-		for _, v := range svc.Scopes {
-			if !slices.Contains(scopes, v) {
-				scopes = append(scopes, v)
-			}
-		}
+		scopes = append(scopes, svc.Scopes...)
 	}
 	slices.Sort(scopes)
 	iss := s.cfg.Issuer
@@ -149,24 +139,20 @@ func (s *Server) serverMetadata(w http.ResponseWriter, r *http.Request) {
 		"code_challenge_methods_supported": []string{"S256"},
 		"token_endpoint_auth_signing_alg_values_supported": []string{"ES256"},
 		"token_endpoint_auth_methods_supported":            []string{"none", "client_secret_post", "client_secret_basic", "private_key_jwt"},
-		"scopes_supported":                                 scopes,
+		"scopes_supported":                                 slices.Compact(scopes),
 		"client_id_metadata_document_supported":            true,
 		"authorization_response_iss_parameter_supported":   true,
 	})
 }
 
+func validRedirects(uris []string) bool {
+	return len(uris) > 0 && !slices.ContainsFunc(uris, func(uri string) bool { return !validRedirect(uri) })
+}
+
 func validRedirect(raw string) bool {
 	u, err := url.Parse(raw)
-	if err != nil || strings.Contains(raw, "#") || !validURLHost(u) {
-		return false
-	}
-	switch u.Scheme {
-	case "https":
-		return true
-	case "http":
-		return isLoopback(u.Hostname())
-	}
-	return false
+	return err == nil && !strings.Contains(raw, "#") && validURLHost(u) &&
+		(u.Scheme == "https" || u.Scheme == "http" && isLoopback(u.Hostname()))
 }
 
 func isLoopback(host string) bool { return host == "localhost" || host == "127.0.0.1" || host == "::1" }
@@ -186,11 +172,7 @@ func clientName(name string) string {
 	if len(name) <= 100 {
 		return name
 	}
-	end := 100
-	for !utf8.RuneStart(name[end]) {
-		end--
-	}
-	return name[:end]
+	return strings.ToValidUTF8(name[:100], "")
 }
 
 func hasGrant() pg.BoolExpression {
@@ -208,26 +190,19 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_client_metadata", "error_description": "body must be JSON"})
 		return
 	}
-	if len(in.RedirectURIs) == 0 || len(in.RedirectURIs) > 10 || slices.ContainsFunc(in.RedirectURIs, func(u string) bool { return !validRedirect(u) }) {
+	if len(in.RedirectURIs) > 10 || !validRedirects(in.RedirectURIs) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_redirect_uri", "error_description": "redirect_uris must be 1 to 10 https or localhost URLs"})
 		return
 	}
-	name := strings.TrimSpace(in.ClientName)
-	if name == "" {
-		name = "Unnamed client"
-	}
-	name = clientName(name)
-	method := in.AuthMethod
-	if method == "" {
-		method = "none"
-	}
+	name := clientName(cmp.Or(strings.TrimSpace(in.ClientName), "Unnamed client"))
+	method := cmp.Or(in.AuthMethod, "none")
 	if method != "none" && method != "client_secret_post" && method != "client_secret_basic" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_client_metadata", "error_description": "token_endpoint_auth_method must be none, client_secret_post or client_secret_basic"})
 		return
 	}
 	tx, err := store.Begin(r.Context(), s.db)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
+		failure(w, err)
 		return
 	}
 	defer tx.Rollback()
@@ -235,14 +210,13 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 	client := table.OAuthClient
 	if _, err := client.DELETE().WHERE(client.CreatedAt.LT_EQ(pg.TimestampzT(now.Add(-registrationTTL))).AND(pg.NOT(hasGrant()))).
 		ExecContext(r.Context(), tx); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
+		failure(w, err)
 		return
 	}
 	var n, recent int
 	burst := pg.CASE().WHEN(client.CreatedAt.GT(pg.TimestampzT(now.Add(-time.Minute)))).THEN(client.ID)
-	query, args := pg.SELECT(pg.COUNT(client.ID), pg.COUNT(burst)).FROM(client).Sql()
-	if err := tx.QueryRowContext(r.Context(), query, args...).Scan(&n, &recent); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
+	if err := store.Row(tx, pg.SELECT(pg.COUNT(client.ID), pg.COUNT(burst)).FROM(client)).Scan(&n, &recent); err != nil {
+		failure(w, err)
 		return
 	}
 	if recent >= registrationBurst {
@@ -254,21 +228,21 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_client_metadata", "error_description": "too many registered clients"})
 		return
 	}
-	var id string
-	secret, secretHash := "", ""
+	var id, secret, secretHash string
 	if method != "none" {
-		secret = random("rcs_", 32)
+		raw := make([]byte, 32)
+		rand.Read(raw)
+		secret = "rcs_" + base64.RawURLEncoding.EncodeToString(raw)
 		secretHash = store.Hash(secret)
 	}
 	uris, _ := json.Marshal(in.RedirectURIs)
-	query, args = client.INSERT(client.SecretHash, client.Name, client.RedirectUris, client.CreatedAt).
-		VALUES(secretHash, name, uris, now).RETURNING(pg.String("rc_").CONCAT(client.ID)).Sql()
-	if err := tx.QueryRowContext(r.Context(), query, args...).Scan(&id); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
+	if err := store.Row(tx, client.INSERT(client.SecretHash, client.Name, client.RedirectUris, client.CreatedAt).
+		VALUES(secretHash, name, uris, now).RETURNING(pg.String("rc_").CONCAT(client.ID))).Scan(&id); err != nil {
+		failure(w, err)
 		return
 	}
 	if err := tx.Commit(); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
+		failure(w, err)
 		return
 	}
 	out := map[string]any{
@@ -283,10 +257,7 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 
 func isMetadataURL(id string) bool {
 	u, err := url.Parse(id)
-	if err != nil || !validURLHost(u) || u.Path == "" || u.Path == "/" || strings.Contains(id, "#") {
-		return false
-	}
-	return u.Scheme == "https"
+	return err == nil && u.Scheme == "https" && validURLHost(u) && u.Path != "" && u.Path != "/" && !strings.Contains(id, "#")
 }
 
 var errClientLookup = errors.New("client database unavailable")
@@ -339,35 +310,29 @@ func (s *Server) metadataClient(r *http.Request, id string) (Client, error) {
 	if c.ID != id {
 		return Client{}, errors.New("client metadata client_id does not match its URL")
 	}
-	if len(c.RedirectURIs) == 0 || slices.ContainsFunc(c.RedirectURIs, func(u string) bool { return !validRedirect(u) }) {
+	if !validRedirects(c.RedirectURIs) {
 		return Client{}, errors.New("client metadata redirect_uris must be https or localhost URLs")
 	}
-	if c.Name == "" {
-		u, _ := url.Parse(id)
-		c.Name = u.Host
-	}
-	c.Name = clientName(c.Name)
+	c.Name = clientName(cmp.Or(c.Name, req.URL.Host))
 	return c, nil
 }
 
-func errorRedirect(redirectURI, state, iss, code, desc string) string {
-	u, _ := url.Parse(redirectURI)
+func (s *Server) callback(redirect, state string, result map[string]string) string {
+	u, _ := url.Parse(redirect)
 	q := u.Query()
-	q.Set("error", code)
-	if desc != "" {
-		q.Set("error_description", desc)
+	for name, value := range result {
+		q.Set(name, value)
 	}
 	if state != "" {
 		q.Set("state", state)
 	}
-	q.Set("iss", iss)
+	q.Set("iss", s.cfg.Issuer)
 	u.RawQuery = q.Encode()
 	return u.String()
 }
 
 func (s *Server) authorize(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	iss := s.cfg.Issuer
 	c, err := s.client(r, q.Get("client_id"))
 	if errors.Is(err, errClientLookup) {
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
@@ -388,7 +353,7 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request) {
 	}
 	state := q.Get("state")
 	fail := func(code, desc string) {
-		http.Redirect(w, r, errorRedirect(redirect, state, iss, code, desc), http.StatusFound)
+		http.Redirect(w, r, s.callback(redirect, state, map[string]string{"error": code, "error_description": desc}), http.StatusFound)
 	}
 	if q.Get("response_type") != "code" {
 		fail("unsupported_response_type", "response_type must be code")
