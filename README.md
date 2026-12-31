@@ -46,6 +46,11 @@ first-party app connections. Agents and machines stay connected.
 
 ## Enroll a machine
 
+Download the [release binary](https://github.com/progamesigner/lofn/releases)
+for Linux or macOS (amd64 or arm64) or Windows (amd64). On Linux and macOS,
+rename it to `lofn` and run `chmod +x lofn`. On Windows, rename it to
+`lofn.exe`. Put it on PATH.
+
 Choose a tenant, name the machine and select its services. Run `lofn enroll`
 on the machine and paste the code within ten minutes. Set `LOFN_ISSUER` to
 Lofn's origin first, such as `https://auth.example.org`. The private key
