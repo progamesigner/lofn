@@ -44,7 +44,7 @@ jobs:
         images: ghcr.io/${{ github.repository }}
         labels: |
           org.opencontainers.image.authors=Yang Sheng Han <progamesigner@gmail.com>
-          org.opencontainers.image.description=Message and task hub for one person and their AI agents
+          org.opencontainers.image.description=Passkey sign-in and OAuth 2.1 identity for people, agents and machines
           org.opencontainers.image.url=https://github.com/${{ github.repository }}
           org.opencontainers.image.vendor=progamesigner
           org.opencontainers.image.version=${{ steps.version.outputs.version }}
