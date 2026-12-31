@@ -15,9 +15,15 @@ The example reads three environment variables.
 - `LOFN_DATABASE_URL` connects to the database with Lofn's own role.
 - `LOFN_SIGNING_KEYS` is a secret JSON Web Key Set. Use P-256 keys with distinct
   `kid` values. The first key must be private. Lofn signs with it and publishes
-  the public parts of all keys.
+  the public parts of all keys. Create a key with the commands
+  below in an empty directory outside the checkout. The second one prints the value.
 - `HUB_PUBLIC_JWK` is the example service's public P-256 key in JSON. The
   service keeps its private key.
+
+```sh
+go run github.com/go-jose/go-jose/v4/jose-util@v4.1.9 generate-key --use sig --alg ES256
+printf '{"keys":[%s]}\n' "$(cat jwk-sig-*-priv.json)"
+```
 
 Start with an empty database. **Only when upgrading from v0.2.1**, run this
 command once before the first migration to mark the existing schema as applied.
@@ -40,8 +46,9 @@ through a proxy to port 7841.
 
 Run `lofn invite` with the same configuration to print a one-time link.
 Open it within 24 hours, register a passkey and create a tenant. Owners can
-invite members from the tenant page. For recovery, run `lofn invite --recover
-usr_…`. Recovery replaces passkeys, signs out all old sessions, revokes
+invite members from the tenant page. Its address ends with the tenant ID that
+services such as Syn need, after `?tenant=`. For recovery, run
+`lofn invite --recover usr_…`. Recovery replaces passkeys, signs out all old sessions, revokes
 first-party app connections and cancels pending invites and enrollment codes
 the user created. Agents and machines stay connected.
 
