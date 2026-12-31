@@ -64,7 +64,11 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	tx, err := store.Begin(r.Context(), s.db)
+	begin := store.Begin
+	if kind == "client_credentials" {
+		begin = store.Unlocked
+	}
+	tx, err := begin(r.Context(), s.db)
 	if err != nil {
 		failure(w, err)
 		return
@@ -111,8 +115,7 @@ func (s *Server) grant(tx *sql.Tx, t, id, client string, f url.Values) (token.Cl
 		FROM(g.INNER_JOIN(m, m.TenantID.EQ(g.TenantID).AND(m.ID.EQ(g.MemberID))).
 			LEFT_JOIN(a, a.TenantID.EQ(g.TenantID).AND(a.ID.EQ(g.Agent)))).
 		WHERE(pg.AND(g.TenantID.EQ(store.Ref("ten_", t)), g.ID.EQ(store.Ref("gr_", id)), clientID.EQ(pg.String(client)),
-			g.RevokedAt.IS_NULL(), m.RevokedAt.IS_NULL(), g.Agent.IS_NULL().OR(a.RevokedAt.IS_NULL()))).
-		FOR(pg.UPDATE().OF(g))).Scan(&c.Audience, &c.Scope, &c.Subject, &authTime)
+			g.RevokedAt.IS_NULL(), m.RevokedAt.IS_NULL(), g.Agent.IS_NULL().OR(a.RevokedAt.IS_NULL())))).Scan(&c.Audience, &c.Scope, &c.Subject, &authTime)
 	if err != nil {
 		return c, err
 	}

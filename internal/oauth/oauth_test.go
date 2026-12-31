@@ -831,6 +831,32 @@ func TestReadinessHasDeadline(t *testing.T) {
 	expect(t, call(p.a, "/readyz", nil), 200)
 }
 
+func TestCleanupCannotAllowStalledReplay(t *testing.T) {
+	p := setup(t)
+	p.two.db.SetMaxOpenConns(1)
+	for _, q := range []string{
+		"CREATE FUNCTION clock_timestamp() RETURNS timestamptz LANGUAGE plpgsql AS $$DECLARE v timestamptz := pg_catalog.clock_timestamp(); BEGIN PERFORM pg_sleep(4); RETURN v; END$$",
+		"SELECT set_config('search_path', current_schema() || ',pg_catalog', false)",
+	} {
+		_, e := p.two.db.Exec(q)
+		check(t, e)
+	}
+	signer, e := jose.NewSigner(jose.SigningKey{Algorithm: jose.ES256, Key: p.keys[service]}, nil)
+	check(t, e)
+	expires := time.Now().Unix() + 3
+	raw, e := jwt.Signed(signer).Claims(token.Claims{Issuer: service, Subject: service, Audience: issuer, ID: rand.Text(), Expires: expires}).Serialize()
+	check(t, e)
+	f := form{"client_assertion_type": {token.AssertionType}, "client_assertion": {raw}, "token": {"invalid"}}
+	expect(t, call(p.a, "/oauth/introspect", f), 200)
+	replay := make(chan *response, 1)
+	go func() { replay <- call(p.b, "/oauth/introspect", f) }()
+	time.Sleep(time.Until(time.Unix(expires, 2e8)))
+	next := assertion(t, service, "", p.keys[service])
+	next.Set("token", "invalid")
+	expect(t, call(p.a, "/oauth/introspect", next), 200)
+	expect(t, <-replay, 401)
+}
+
 func TestMetadataFetchedOnlyAtAuthorization(t *testing.T) {
 	p := setup(t)
 	u := p.user()

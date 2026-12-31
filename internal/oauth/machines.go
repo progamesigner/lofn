@@ -99,30 +99,27 @@ func (s *Server) assertion(tx *sql.Tx, f url.Values, service bool) (token.Claims
 			return c, err
 		}
 	}
-	// Every replica must use one clock, read after taking the lock.
-	var clock time.Time
-	if err = store.Row(tx, pg.SELECT(pg.Func("clock_timestamp"))).Scan(&clock); err != nil {
-		return c, err
-	}
-	now := clock.Unix()
-	if j.Claims(key.Key, &c) != nil || c.Subject != c.Issuer || c.Audience != s.cfg.Issuer || c.ID == "" || c.Expires <= now || c.Expires > now+60 || f.Has("client_id") && f.Get("client_id") != c.Issuer {
+	if j.Claims(key.Key, &c) != nil || c.Subject != c.Issuer || c.Audience != s.cfg.Issuer || c.ID == "" || f.Has("client_id") && f.Get("client_id") != c.Issuer {
 		return c, invalidClient
 	}
 	a := table.Assertion
-	if _, err = a.DELETE().WHERE(a.Expires.LT_EQ(pg.TimestampzT(time.Unix(now, 0)))).Exec(tx); err != nil {
-		return c, err
-	}
-	res, err := a.INSERT(a.Issuer, a.Jti, a.Expires).VALUES(c.Issuer, c.ID, time.Unix(c.Expires, 0)).
-		ON_CONFLICT().DO_NOTHING().Exec(tx)
-	if err != nil {
-		return c, err
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return c, err
-	}
-	if n == 0 {
+	// Read the shared clock after the insert, or cleanup could let a stalled replay through.
+	var clock time.Time
+	err = store.Row(tx, a.INSERT(a.Issuer, a.Jti, a.Expires).VALUES(c.Issuer, c.ID, time.Unix(c.Expires, 0)).
+		ON_CONFLICT().DO_NOTHING().RETURNING(pg.Func("clock_timestamp"))).Scan(&clock)
+	if errors.Is(err, sql.ErrNoRows) {
 		return c, invalidClient
+	}
+	if err != nil {
+		return c, err
+	}
+	now := clock.Unix()
+	if c.Expires <= now || c.Expires > now+60 {
+		return c, invalidClient
+	}
+	old := pg.SELECT(a.ID).FROM(a).WHERE(a.Expires.LT_EQ(pg.TimestampzT(time.Unix(now, 0)))).FOR(pg.UPDATE().SKIP_LOCKED())
+	if _, err = a.DELETE().WHERE(a.ID.IN(old)).Exec(tx); err != nil {
+		return c, err
 	}
 	return c, nil
 }
@@ -143,7 +140,7 @@ func (s *Server) introspect(w http.ResponseWriter, r *http.Request) {
 		failure(w, invalidClient)
 		return
 	}
-	tx, err := store.Begin(r.Context(), s.db)
+	tx, err := store.Unlocked(r.Context(), s.db)
 	if err != nil {
 		failure(w, err)
 		return
