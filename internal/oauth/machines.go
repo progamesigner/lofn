@@ -52,15 +52,16 @@ func (s *Server) enroll(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 201, map[string]string{"tenant": t, "client_id": id})
 }
 
-func instance(tx *sql.Tx, t, id, resource string) (jose.JSONWebKey, error) {
+func instance(tx *sql.Tx, t, id, resource string) (jose.JSONWebKey, string, error) {
 	var data []byte
+	var name string
 	var k jose.JSONWebKey
-	err := tx.QueryRow(`SELECT i.public_key FROM instance i JOIN membership m ON m.tenant_id=i.tenant_id AND m.id=i.creator
- WHERE i.tenant_id=$1 AND i.id=$2 AND i.revoked_at IS NULL AND m.revoked_at IS NULL AND i.services ? $3`, store.ID("ten_", t), store.ID("ins_", id), resource).Scan(&data)
+	err := tx.QueryRow(`SELECT i.public_key,i.name FROM instance i JOIN membership m ON m.tenant_id=i.tenant_id AND m.id=i.creator
+ WHERE i.tenant_id=$1 AND i.id=$2 AND i.revoked_at IS NULL AND m.revoked_at IS NULL AND i.services ? $3`, store.ID("ten_", t), store.ID("ins_", id), resource).Scan(&data, &name)
 	if err != nil {
-		return k, err
+		return k, "", err
 	}
-	return k, json.Unmarshal(data, &k)
+	return k, name, json.Unmarshal(data, &k)
 }
 
 func (s *Server) assertion(tx *sql.Tx, f url.Values, service bool) (token.Claims, error) {
@@ -80,7 +81,7 @@ func (s *Server) assertion(tx *sql.Tx, f url.Values, service bool) (token.Claims
 		}
 		key = svc.Key
 	} else {
-		key, err = instance(tx, c.Tenant, c.Issuer, f.Get("resource"))
+		key, _, err = instance(tx, c.Tenant, c.Issuer, f.Get("resource"))
 		if errors.Is(err, sql.ErrNoRows) {
 			return c, invalidClient
 		}
@@ -137,10 +138,11 @@ func (s *Server) introspect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c, verify := token.Verify(r.PostForm.Get("token"), s.keys, s.cfg.Issuer, a.Issuer)
+	var name string
 	active := false
 	if verify == nil {
 		if c.Kind == "instance" {
-			_, err = instance(tx, c.Tenant, c.Subject, a.Issuer)
+			_, name, err = instance(tx, c.Tenant, c.Subject, a.Issuer)
 		} else {
 			var g token.Claims
 			g, err = s.grant(tx, c.Tenant, c.Grant, c.Client, url.Values{"resource": {a.Issuer}})
@@ -163,7 +165,8 @@ func (s *Server) introspect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, struct {
-		Active bool `json:"active"`
+		Active bool   `json:"active"`
+		Name   string `json:"name,omitempty"`
 		token.Claims
-	}{true, c})
+	}{true, name, c})
 }

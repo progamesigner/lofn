@@ -316,17 +316,21 @@ func assertion(t *testing.T, id, tenant string, key jose.JSONWebKey) form {
 	return form{"client_id": {id}, "client_assertion": {raw}, "client_assertion_type": {token.AssertionType}, "grant_type": {"client_credentials"}, "resource": {service}}
 }
 
-func (p *pair) active(raw, audience string, want bool) {
+func (p *pair) active(raw, audience string, want bool) json.RawMessage {
 	p.t.Helper()
 	f := assertion(p.t, audience, "", p.keys[audience])
 	f.Set("token", raw)
 	w := expect(p.t, call(p.b, "/oauth/introspect", f), 200)
-	var v struct{ Active *bool }
+	var v struct {
+		Active *bool
+		Name   json.RawMessage
+	}
 	check(p.t, json.Unmarshal(w.Body.Bytes(), &v))
 	if v.Active == nil || *v.Active != want {
 		p.t.Fatalf("want active=%t", want)
 	}
 	expect(p.t, call(p.a, "/oauth/introspect", f), 401)
+	return v.Name
 }
 
 func TestTokenBoundToService(t *testing.T) {
@@ -337,7 +341,9 @@ func TestTokenBoundToService(t *testing.T) {
 	if _, e := token.Verify(raw, p.one.keys, issuer, other); e == nil {
 		t.Fatal("accepted by another service")
 	}
-	p.active(raw, service, true)
+	if p.active(raw, service, true) != nil {
+		t.Fatal("user introspection included name")
+	}
 	p.active(raw, other, false)
 	expect(t, call(p.a, "/oauth/introspect", form{"token": {raw}}), 401)
 	f := exchange("native", p.authorize(u, tenant, "native"))
@@ -413,7 +419,9 @@ func TestRevocationImmediatelyStopsExchangeAndIntrospection(t *testing.T) {
 	f := assertion(t, id, tenant, k)
 	ws := p.race("/oauth/token", f, f, nil, nil, 200, 401)
 	raw := field(t, ws[0], "access_token")
-	p.active(raw, service, true)
+	if name := p.active(raw, service, true); string(name) != `"Laptop"` {
+		t.Fatalf("unexpected instance name %s", name)
+	}
 	expect(t, call(p.a, "/", action(tenant, "machine", id), u.cookie), 303)
 	expect(t, call(p.b, "/oauth/token", assertion(t, id, tenant, k)), 401)
 	p.active(raw, service, false)

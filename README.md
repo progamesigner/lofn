@@ -86,6 +86,8 @@ Use the service URL for `iss` and `sub`, the Lofn issuer string for `aud`, a
 unique `jti` and an `exp` 30 seconds ahead, as the CLI does. Lofn accepts an
 expiry after its current time and at most 60 seconds ahead. It ignores `iat`
 to allow for clock skew. Require `active` to be true. Other audiences always return false.
+For active tokens with `kind` set to `instance`, the introspection response
+also includes the machine's registered `name`. The access token omits it.
 
 To rotate keys, publish the new public key on all replicas. Wait five minutes,
 then put its private key first. Keep the old public key until ten minutes after
