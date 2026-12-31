@@ -75,7 +75,7 @@ func Run(args []string, version string) error {
 		} else if len(args) != 1 {
 			return usage
 		}
-		tx, err := store.Begin(ctx, db.DB())
+		tx, err := store.Begin(ctx, db)
 		if err != nil {
 			return err
 		}
@@ -97,7 +97,7 @@ func Run(args []string, version string) error {
 	if err != nil {
 		return err
 	}
-	s, err := oauth.New(db.DB(), settings, keys)
+	s, err := oauth.New(db, settings, keys)
 	if err != nil {
 		return err
 	}

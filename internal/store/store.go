@@ -36,11 +36,7 @@ func Ref(prefix, value string) pg.StringExpression {
 	return pg.UUID(id)
 }
 
-type Store struct {
-	db *sql.DB
-}
-
-func Open(ctx context.Context, dsn string) (*Store, error) {
+func Open(ctx context.Context, dsn string) (*sql.DB, error) {
 	if dsn == "" {
 		return nil, errors.New("database URL is required")
 	}
@@ -60,12 +56,8 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("unsupported database version %d", version)
 	}
-	return &Store{db: db}, nil
+	return db, nil
 }
-
-func (s *Store) Close() error { return s.db.Close() }
-
-func (s *Store) DB() *sql.DB { return s.db }
 
 // Begin serializes commands through commit.
 func Begin(ctx context.Context, db *sql.DB) (*sql.Tx, error) {

@@ -75,7 +75,7 @@ func setup(t *testing.T) *pair {
 		db, e := store.Open(t.Context(), dsn)
 		check(t, e)
 		t.Cleanup(func() { db.Close() })
-		p.db = db.DB()
+		p.db = db
 		s, e := New(p.db, cfg, keys)
 		check(t, e)
 		m := http.NewServeMux()
