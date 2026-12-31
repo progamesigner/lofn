@@ -799,6 +799,22 @@ func TestClockSkew(t *testing.T) {
 	}
 }
 
+func TestAssertionsUseDatabaseClock(t *testing.T) {
+	p := setup(t)
+	f := assertion(t, service, "", p.keys[service])
+	f.Set("token", "invalid")
+	p.two.db.SetMaxOpenConns(1)
+	for _, q := range []string{
+		"CREATE FUNCTION clock_timestamp() RETURNS timestamptz LANGUAGE sql AS $$SELECT pg_catalog.clock_timestamp() + interval '31 seconds'$$",
+		"SELECT set_config('search_path', current_schema() || ',pg_catalog', false)",
+	} {
+		_, e := p.two.db.Exec(q)
+		check(t, e)
+	}
+	expect(t, call(p.b, "/oauth/introspect", f), 401)
+	expect(t, call(p.a, "/oauth/introspect", f), 200)
+}
+
 func TestMetadataFetchedOnlyAtAuthorization(t *testing.T) {
 	p := setup(t)
 	u := p.user()

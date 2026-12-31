@@ -99,7 +99,12 @@ func (s *Server) assertion(tx *sql.Tx, f url.Values, service bool) (token.Claims
 			return c, err
 		}
 	}
-	now := time.Now().Unix()
+	// Every replica must use one clock, read after taking the lock.
+	var clock time.Time
+	if err = store.Row(tx, pg.SELECT(pg.Func("clock_timestamp"))).Scan(&clock); err != nil {
+		return c, err
+	}
+	now := clock.Unix()
 	if j.Claims(key.Key, &c) != nil || c.Subject != c.Issuer || c.Audience != s.cfg.Issuer || c.ID == "" || c.Expires <= now || c.Expires > now+60 || f.Has("client_id") && f.Get("client_id") != c.Issuer {
 		return c, invalidClient
 	}
