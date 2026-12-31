@@ -9,7 +9,9 @@ import (
 	"strings"
 	"time"
 
+	pg "github.com/go-jet/jet/v2/postgres"
 	jose "github.com/go-jose/go-jose/v4"
+	"github.com/progamesigner/lofn/internal/db/lofn/public/table"
 	"github.com/progamesigner/lofn/internal/store"
 	"github.com/progamesigner/lofn/internal/token"
 )
@@ -36,9 +38,14 @@ func (s *Server) enroll(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback()
 	var creator, id string
-	err = tx.QueryRow(`WITH code AS (DELETE FROM enrollment_code WHERE tenant_id=$1 AND hash=$2 AND expires>now() RETURNING *)
- INSERT INTO instance(tenant_id,creator,name,services,public_key)
- SELECT tenant_id,creator,name,services,$3 FROM code RETURNING creator,'ins_'||id`, store.ID("ten_", t), store.Hash(in.Code), data).Scan(&creator, &id)
+	e, i := table.EnrollmentCode, table.Instance
+	code := pg.CTE("code")
+	consume := e.DELETE().WHERE(pg.AND(e.TenantID.EQ(store.Ref("ten_", t)), e.Hash.EQ(pg.String(store.Hash(in.Code))), e.Expires.GT(pg.NOW()))).
+		RETURNING(e.TenantID, e.Creator, e.Name, e.Services)
+	insert := i.INSERT(i.TenantID, i.Creator, i.Name, i.Services, i.PublicKey).
+		QUERY(pg.SELECT(e.TenantID.From(code), e.Creator.From(code), e.Name.From(code), e.Services.From(code), pg.Json(string(data))).FROM(code)).
+		RETURNING(i.Creator, pg.String("ins_").CONCAT(i.ID))
+	err = store.Row(tx, pg.WITH(code.AS(consume))(insert)).Scan(&creator, &id)
 	if err == nil {
 		err = store.AuditMember(tx, t, creator, "enrolled", id)
 	}
@@ -56,8 +63,11 @@ func instance(tx *sql.Tx, t, id, resource string) (jose.JSONWebKey, string, erro
 	var data []byte
 	var name string
 	var k jose.JSONWebKey
-	err := tx.QueryRow(`SELECT i.public_key,i.name FROM instance i JOIN membership m ON m.tenant_id=i.tenant_id AND m.id=i.creator
- WHERE i.tenant_id=$1 AND i.id=$2 AND i.revoked_at IS NULL AND m.revoked_at IS NULL AND i.services ? $3`, store.ID("ten_", t), store.ID("ins_", id), resource).Scan(&data, &name)
+	i, m := table.Instance, table.Membership
+	err := store.Row(tx, pg.SELECT(i.PublicKey, i.Name).
+		FROM(i.INNER_JOIN(m, m.TenantID.EQ(i.TenantID).AND(m.ID.EQ(i.Creator)))).
+		WHERE(pg.AND(i.TenantID.EQ(store.Ref("ten_", t)), i.ID.EQ(store.Ref("ins_", id)),
+			i.RevokedAt.IS_NULL(), m.RevokedAt.IS_NULL(), pg.BoolExp(pg.Func("jsonb_exists", i.Services, pg.String(resource)))))).Scan(&data, &name)
 	if err != nil {
 		return k, "", err
 	}
@@ -93,10 +103,12 @@ func (s *Server) assertion(tx *sql.Tx, f url.Values, service bool) (token.Claims
 	if j.Claims(key.Key, &c) != nil || c.Subject != c.Issuer || c.Audience != s.cfg.Issuer || c.ID == "" || c.Expires <= now || c.Expires > now+60 || f.Has("client_id") && f.Get("client_id") != c.Issuer {
 		return c, invalidClient
 	}
-	if _, err = tx.Exec("DELETE FROM assertion WHERE expires<=$1", time.Unix(now, 0)); err != nil {
+	a := table.Assertion
+	if _, err = a.DELETE().WHERE(a.Expires.LT_EQ(pg.TimestampzT(time.Unix(now, 0)))).Exec(tx); err != nil {
 		return c, err
 	}
-	res, err := tx.Exec("INSERT INTO assertion(issuer,jti,expires) VALUES($1,$2,$3) ON CONFLICT DO NOTHING", c.Issuer, c.ID, time.Unix(c.Expires, 0))
+	res, err := a.INSERT(a.Issuer, a.Jti, a.Expires).VALUES(c.Issuer, c.ID, time.Unix(c.Expires, 0)).
+		ON_CONFLICT().DO_NOTHING().Exec(tx)
 	if err != nil {
 		return c, err
 	}

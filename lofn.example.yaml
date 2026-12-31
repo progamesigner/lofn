@@ -1,0 +1,12 @@
+version: 1
+issuer: https://auth.example.org
+database_url: ${LOFN_DATABASE_URL}
+signing_keys: ${LOFN_SIGNING_KEYS}
+services:
+  https://hub.example.org/mcp:
+    scopes: [read, write]
+    key: ${HUB_PUBLIC_JWK}
+apps:
+  vegtam:
+    client_name: Vegtam
+    redirect_uris: [https://vegtam.example.org/callback]

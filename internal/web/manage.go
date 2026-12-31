@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 
+	pg "github.com/go-jet/jet/v2/postgres"
+	"github.com/progamesigner/lofn/internal/db/lofn/public/table"
 	"github.com/progamesigner/lofn/internal/store"
 )
 
@@ -19,11 +21,14 @@ type Member struct {
 
 func Membership(tx *sql.Tx, tenant, user string) (Member, error) {
 	m := Member{Tenant: tenant}
-	err := tx.QueryRow("SELECT id,role='owner' FROM membership WHERE tenant_id=$1 AND user_id=$2 AND revoked_at IS NULL", store.ID("ten_", tenant), store.ID("usr_", user)).Scan(&m.ID, &m.Owner)
+	member := table.Membership
+	err := store.Row(tx, pg.SELECT(member.ID, member.Role.EQ(pg.String("owner"))).FROM(member).
+		WHERE(pg.AND(member.TenantID.EQ(store.Ref("ten_", tenant)), member.UserID.EQ(store.Ref("usr_", user)), member.RevokedAt.IS_NULL()))).Scan(&m.ID, &m.Owner)
 	return m, err
 }
 
-func list(tx *sql.Tx, q string, args ...any) ([]Item, error) {
+func list(tx *sql.Tx, stmt pg.SelectStatement) ([]Item, error) {
+	q, args := stmt.Sql()
 	rows, err := tx.Query(q, args...)
 	if err != nil {
 		return nil, err
@@ -41,11 +46,24 @@ func list(tx *sql.Tx, q string, args ...any) ([]Item, error) {
 }
 
 func Tenants(tx *sql.Tx, id string) ([]Item, error) {
-	return list(tx, "SELECT 'ten_'||t.id,t.name FROM tenant t JOIN membership m ON m.tenant_id=t.id WHERE m.user_id=$1 AND m.revoked_at IS NULL ORDER BY name", store.ID("usr_", id))
+	t, m := table.Tenant, table.Membership
+	return list(tx, pg.SELECT(pg.String("ten_").CONCAT(t.ID), t.Name).FROM(t.INNER_JOIN(m, m.TenantID.EQ(t.ID))).
+		WHERE(m.UserID.EQ(store.Ref("usr_", id)).AND(m.RevokedAt.IS_NULL())).ORDER_BY(t.Name.ASC()))
+}
+
+func (m Member) agents() pg.BoolExpression {
+	a := table.Agent
+	return pg.AND(a.TenantID.EQ(store.Ref("ten_", m.Tenant)), a.RevokedAt.IS_NULL(), a.Creator.EQ(store.Ref("", m.ID)).OR(pg.Bool(m.Owner)))
+}
+
+func (m Member) instances() pg.BoolExpression {
+	i := table.Instance
+	return pg.AND(i.TenantID.EQ(store.Ref("ten_", m.Tenant)), i.RevokedAt.IS_NULL(), i.Creator.EQ(store.Ref("", m.ID)).OR(pg.Bool(m.Owner)))
 }
 
 func (m Member) Agents(tx *sql.Tx) ([]Item, error) {
-	return list(tx, "SELECT 'agt_'||id,name FROM agent WHERE tenant_id=$1 AND revoked_at IS NULL AND (creator=$2 OR $3)", store.ID("ten_", m.Tenant), store.ID("", m.ID), m.Owner)
+	a := table.Agent
+	return list(tx, pg.SELECT(pg.String("agt_").CONCAT(a.ID), a.Name).FROM(a).WHERE(m.agents()))
 }
 
 type machine struct {
@@ -56,7 +74,9 @@ type machine struct {
 func (m machine) Allows(service string) bool { return slices.Contains(m.Services, service) }
 
 func (m Member) machines(tx *sql.Tx) ([]machine, error) {
-	rows, err := tx.Query("SELECT 'ins_'||id,name,services FROM instance WHERE tenant_id=$1 AND revoked_at IS NULL AND (creator=$2 OR $3)", store.ID("ten_", m.Tenant), store.ID("", m.ID), m.Owner)
+	i := table.Instance
+	query, args := pg.SELECT(pg.String("ins_").CONCAT(i.ID), i.Name, i.Services).FROM(i).WHERE(m.instances()).Sql()
+	rows, err := tx.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -77,14 +97,16 @@ func (m Member) machines(tx *sql.Tx) ([]machine, error) {
 }
 
 func (m Member) Agent(tx *sql.Tx, id, name string) (string, error) {
+	a := table.Agent
 	if id != "" {
-		err := tx.QueryRow("SELECT 'agt_'||id FROM agent WHERE tenant_id=$1 AND id=$2 AND revoked_at IS NULL AND (creator=$3 OR $4)", store.ID("ten_", m.Tenant), store.ID("agt_", id), m.ID, m.Owner).Scan(&id)
+		err := store.Row(tx, pg.SELECT(pg.String("agt_").CONCAT(a.ID)).FROM(a).WHERE(m.agents().AND(a.ID.EQ(store.Ref("agt_", id))))).Scan(&id)
 		return id, err
 	}
 	if strings.TrimSpace(name) == "" {
 		return "", sql.ErrNoRows
 	}
-	if err := tx.QueryRow("INSERT INTO agent(tenant_id,creator,name) VALUES($1,$2,$3) RETURNING 'agt_'||id", store.ID("ten_", m.Tenant), m.ID, name).Scan(&id); err != nil {
+	if err := store.Row(tx, a.INSERT(a.TenantID, a.Creator, a.Name).VALUES(store.ID("ten_", m.Tenant), m.ID, name).
+		RETURNING(pg.String("agt_").CONCAT(a.ID))).Scan(&id); err != nil {
 		return "", err
 	}
 	return id, store.AuditMember(tx, m.Tenant, m.ID, "agent", id)
@@ -117,11 +139,15 @@ func (s *Server) home(w http.ResponseWriter, r *http.Request, tx *sql.Tx, u Sess
 		if err != nil {
 			return err
 		}
-		v.Keys, err = list(tx, "SELECT encode(credential_id,'hex'),name||' · '||last_used::text FROM passkey WHERE user_id=$1", store.ID("usr_", u.User))
+		p, sessions := table.Passkey, table.Session
+		user := store.Ref("usr_", u.User)
+		v.Keys, err = list(tx, pg.SELECT(pg.ENCODE(p.CredentialID, pg.String("hex")), pg.CONCAT(p.Name, pg.String(" · "), p.LastUsed)).
+			FROM(p).WHERE(p.UserID.EQ(user)))
 		if err != nil {
 			return err
 		}
-		v.Devices, err = list(tx, "SELECT id,verified::text FROM session WHERE user_id=$1 AND expires>now()", store.ID("usr_", u.User))
+		v.Devices, err = list(tx, pg.SELECT(sessions.ID, pg.CAST(sessions.Verified).AS_TEXT()).FROM(sessions).
+			WHERE(sessions.UserID.EQ(user).AND(sessions.Expires.GT(pg.NOW()))))
 		if err != nil {
 			return err
 		}
@@ -137,11 +163,19 @@ func (s *Server) home(w http.ResponseWriter, r *http.Request, tx *sql.Tx, u Sess
 				}
 				m = Member{Tenant: t, ID: v.Remove}
 			} else {
-				v.Members, err = list(tx, `SELECT m.id,u.name||' · '||m.role FROM membership m JOIN "user" u ON u.id=m.user_id WHERE m.tenant_id=$1 AND revoked_at IS NULL`, store.ID("ten_", t))
+				member, users := table.Membership, table.User
+				tenant := store.Ref("ten_", t)
+				v.Members, err = list(tx, pg.SELECT(member.ID, pg.CONCAT(users.Name, pg.String(" · "), member.Role)).
+					FROM(member.INNER_JOIN(users, users.ID.EQ(member.UserID))).
+					WHERE(member.TenantID.EQ(tenant).AND(member.RevokedAt.IS_NULL())))
 				if err != nil {
 					return err
 				}
-				v.Grants, err = list(tx, `SELECT 'gr_'||g.id,g.client_name||' · '||resource FROM oauth_grant g LEFT JOIN agent a ON a.tenant_id=g.tenant_id AND a.id=g.agent WHERE g.tenant_id=$1 AND g.revoked_at IS NULL AND (g.member_id=$2 OR a.creator=$2 OR $3)`, store.ID("ten_", t), m.ID, m.Owner)
+				g, a := table.OAuthGrant, table.Agent
+				id := store.Ref("", m.ID)
+				v.Grants, err = list(tx, pg.SELECT(pg.String("gr_").CONCAT(g.ID), pg.CONCAT(g.ClientName, pg.String(" · "), g.Resource)).
+					FROM(g.LEFT_JOIN(a, a.TenantID.EQ(g.TenantID).AND(a.ID.EQ(g.Agent)))).
+					WHERE(pg.AND(g.TenantID.EQ(tenant), g.RevokedAt.IS_NULL(), pg.OR(g.MemberID.EQ(id), a.Creator.EQ(id), pg.Bool(m.Owner)))))
 				if err != nil {
 					return err
 				}
@@ -162,8 +196,15 @@ func (s *Server) home(w http.ResponseWriter, r *http.Request, tx *sql.Tx, u Sess
 	return page.Execute(w, v)
 }
 
-func change(tx *sql.Tx, q string, args ...any) error {
-	res, err := tx.Exec(q, args...)
+func revokeGrants(tenant, member pg.StringExpression, owner bool, match pg.BoolExpression) pg.Statement {
+	g, a := table.OAuthGrant, table.Agent
+	agents := pg.SELECT(a.ID).FROM(a).WHERE(a.TenantID.EQ(tenant).AND(a.Creator.EQ(member)))
+	return g.UPDATE(g.RevokedAt, g.UpdatedAt).SET(pg.NOW(), pg.NOW()).
+		WHERE(pg.AND(g.TenantID.EQ(tenant), g.RevokedAt.IS_NULL(), match, pg.OR(g.MemberID.EQ(member), pg.Bool(owner), g.Agent.IN(agents))))
+}
+
+func change(tx *sql.Tx, q pg.Statement) error {
+	res, err := q.Exec(tx)
 	if err != nil {
 		return err
 	}
@@ -191,25 +232,31 @@ func (s *Server) manage(w http.ResponseWriter, r *http.Request, tx *sql.Tx, u Se
 	switch action {
 	case "device":
 		t = ""
-		err = change(tx, "DELETE FROM session WHERE user_id=$1 AND id=$2", store.ID("usr_", u.User), store.ID("", id))
+		d := table.Session
+		err = change(tx, d.DELETE().WHERE(d.UserID.EQ(store.Ref("usr_", u.User)).AND(d.ID.EQ(store.Ref("", id)))))
 	case "passkey":
 		t = ""
-		err = change(tx, "DELETE FROM passkey WHERE user_id=$1 AND encode(credential_id,'hex')=$2 AND (SELECT count(*) FROM passkey WHERE user_id=$1)>1", store.ID("usr_", u.User), id)
+		p := table.Passkey
+		owned := p.UserID.EQ(store.Ref("usr_", u.User))
+		count := pg.SELECT(pg.COUNT(p.ID)).FROM(p).WHERE(owned)
+		err = change(tx, p.DELETE().WHERE(pg.AND(owned, pg.ENCODE(p.CredentialID, pg.String("hex")).EQ(pg.String(id)), pg.IntExp(count).GT(pg.Int(1)))))
 		id = u.User
 	case "tenant":
 		if name == "" {
 			return sql.ErrNoRows
 		}
-		if err = tx.QueryRow("INSERT INTO tenant(name) VALUES($1) RETURNING 'ten_'||id", name).Scan(&t); err == nil {
+		tenants, members := table.Tenant, table.Membership
+		if err = store.Row(tx, tenants.INSERT(tenants.Name).VALUES(name).RETURNING(pg.String("ten_").CONCAT(tenants.ID))).Scan(&t); err == nil {
 			id = t
-			_, err = tx.Exec("INSERT INTO membership(tenant_id,user_id,role) VALUES($1,$2,'owner')", store.ID("ten_", t), store.ID("usr_", u.User))
+			_, err = members.INSERT(members.TenantID, members.UserID, members.Role).VALUES(store.ID("ten_", t), store.ID("usr_", u.User), "owner").Exec(tx)
 		}
 	default:
 		m, e := Membership(tx, t, u.User)
 		if e != nil {
 			return e
 		}
-		tenant := store.ID("ten_", t)
+		tenant := store.Ref("ten_", t)
+		a, i, g := table.Agent, table.Instance, table.OAuthGrant
 		switch action {
 		case "invite":
 			if !m.Owner {
@@ -234,44 +281,61 @@ func (s *Server) manage(w http.ResponseWriter, r *http.Request, tx *sql.Tx, u Se
 				return e
 			}
 			if action == "services" {
-				err = change(tx, "UPDATE instance SET services=$1,updated_at=now() WHERE tenant_id=$2 AND id=$3 AND revoked_at IS NULL", data, tenant, store.ID("ins_", id))
+				err = change(tx, i.UPDATE(i.Services, i.UpdatedAt).SET(data, pg.NOW()).
+					WHERE(pg.AND(i.TenantID.EQ(tenant), i.ID.EQ(store.Ref("ins_", id)), i.RevokedAt.IS_NULL())))
 				break
 			}
 			result = store.Code(t)
 			id = m.ID
-			if _, err = tx.Exec("DELETE FROM enrollment_code WHERE tenant_id=$1 AND expires<=now()", tenant); err != nil {
+			code := table.EnrollmentCode
+			if _, err = code.DELETE().WHERE(code.TenantID.EQ(tenant).AND(code.Expires.LT_EQ(pg.NOW()))).Exec(tx); err != nil {
 				return err
 			}
-			_, err = tx.Exec("INSERT INTO enrollment_code(tenant_id,hash,creator,name,services) VALUES($1,$2,$3,$4,$5)", tenant, store.Hash(result), m.ID, name, data)
-		case "revoke-agent", "machine":
-			table, prefix := "agent", "agt_"
-			if action == "machine" {
-				table, prefix = "instance", "ins_"
-			}
-			err = change(tx, "UPDATE "+table+" SET revoked_at=now(),updated_at=now() WHERE tenant_id=$1 AND id=$2 AND revoked_at IS NULL AND (creator=$3 OR $4)", tenant, store.ID(prefix, id), m.ID, m.Owner)
-			if err == nil && action == "revoke-agent" {
-				_, err = tx.Exec("UPDATE oauth_grant SET revoked_at=now(),updated_at=now() WHERE tenant_id=$1 AND agent=$2 AND revoked_at IS NULL", tenant, store.ID("agt_", id))
+			_, err = code.INSERT(code.TenantID, code.Hash, code.Creator, code.Name, code.Services).
+				VALUES(tenant, store.Hash(result), m.ID, name, data).Exec(tx)
+		case "machine":
+			err = change(tx, i.UPDATE(i.RevokedAt, i.UpdatedAt).SET(pg.NOW(), pg.NOW()).
+				WHERE(m.instances().AND(i.ID.EQ(store.Ref("ins_", id)))))
+		case "revoke-agent":
+			agent := store.Ref("agt_", id)
+			err = change(tx, a.UPDATE(a.RevokedAt, a.UpdatedAt).SET(pg.NOW(), pg.NOW()).WHERE(m.agents().AND(a.ID.EQ(agent))))
+			if err == nil {
+				_, err = g.UPDATE(g.RevokedAt, g.UpdatedAt).SET(pg.NOW(), pg.NOW()).
+					WHERE(pg.AND(g.TenantID.EQ(tenant), g.Agent.EQ(agent), g.RevokedAt.IS_NULL())).Exec(tx)
 			}
 		case "grant":
-			err = change(tx, `UPDATE oauth_grant SET revoked_at=now(),updated_at=now() WHERE tenant_id=$1 AND id=$2 AND revoked_at IS NULL AND (member_id=$3 OR $4 OR agent IN (SELECT id FROM agent WHERE tenant_id=$1 AND creator=$3))`, tenant, store.ID("gr_", id), m.ID, m.Owner)
+			err = change(tx, revokeGrants(tenant, store.Ref("", m.ID), m.Owner, g.ID.EQ(store.Ref("gr_", id))))
 		case "promote", "demote", "remove":
 			if !m.Owner {
 				return sql.ErrNoRows
 			}
+			member := table.Membership
+			target := store.Ref("", id)
+			active := member.TenantID.EQ(tenant).AND(member.RevokedAt.IS_NULL())
+			match := active.AND(member.ID.EQ(target))
 			if action == "promote" {
-				err = change(tx, "UPDATE membership SET role='owner',updated_at=now() WHERE tenant_id=$1 AND id=$2 AND revoked_at IS NULL", tenant, store.ID("", id))
+				err = change(tx, member.UPDATE(member.Role, member.UpdatedAt).SET("owner", pg.NOW()).WHERE(match))
 				break
 			}
-			err = change(tx, `UPDATE membership SET role='member',revoked_at=CASE WHEN $3 THEN now() END,updated_at=now() WHERE tenant_id=$1 AND id=$2 AND revoked_at IS NULL AND (role!='owner' OR EXISTS(SELECT FROM membership WHERE tenant_id=$1 AND id!=$2 AND role='owner' AND revoked_at IS NULL))`, tenant, store.ID("", id), action == "remove")
+			owner := member.Role.EQ(pg.String("owner"))
+			another := pg.SELECT(member.ID).FROM(member).WHERE(pg.AND(active, owner, member.ID.NOT_EQ(target)))
+			var revoked pg.Expression = pg.NULL
+			if action == "remove" {
+				revoked = pg.NOW()
+			}
+			err = change(tx, member.UPDATE(member.Role, member.RevokedAt, member.UpdatedAt).SET("member", revoked, pg.NOW()).
+				WHERE(match.AND(pg.NOT(owner).OR(pg.EXISTS(another)))))
 			if err == nil && action == "remove" {
-				for _, q := range []string{
-					"UPDATE agent SET revoked_at=now(),updated_at=now() WHERE revoked_at IS NULL AND tenant_id=$1 AND creator=$2",
-					"UPDATE instance SET revoked_at=now(),updated_at=now() WHERE revoked_at IS NULL AND tenant_id=$1 AND creator=$2",
-					"DELETE FROM enrollment_code WHERE tenant_id=$1 AND creator=$2",
-					"DELETE FROM invite WHERE tenant_id=$1 AND creator=$2",
-					"UPDATE oauth_grant SET revoked_at=now(),updated_at=now() WHERE revoked_at IS NULL AND tenant_id=$1 AND (member_id=$2 OR agent IN (SELECT id FROM agent WHERE tenant_id=$1 AND creator=$2))",
+				code, invite := table.EnrollmentCode, table.Invite
+				removed := Member{Tenant: t, ID: id}
+				for _, q := range []pg.Statement{
+					a.UPDATE(a.RevokedAt, a.UpdatedAt).SET(pg.NOW(), pg.NOW()).WHERE(removed.agents()),
+					i.UPDATE(i.RevokedAt, i.UpdatedAt).SET(pg.NOW(), pg.NOW()).WHERE(removed.instances()),
+					code.DELETE().WHERE(code.TenantID.EQ(tenant).AND(code.Creator.EQ(target))),
+					invite.DELETE().WHERE(invite.TenantID.EQ(tenant).AND(invite.Creator.EQ(target))),
+					revokeGrants(tenant, target, false, pg.Bool(true)),
 				} {
-					if _, err = tx.Exec(q, tenant, id); err != nil {
+					if _, err = q.Exec(tx); err != nil {
 						return err
 					}
 				}

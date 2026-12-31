@@ -1,4 +1,4 @@
-package main
+package cli
 
 import (
 	"bufio"
@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -69,7 +70,7 @@ func TestEnrollAndToken(t *testing.T) {
 	os.Stdin, http.DefaultTransport = in, server.Client().Transport
 	path := filepath.Join(t.TempDir(), "lofn", "machine.json")
 	t.Setenv("LOFN_MACHINE_FILE", path)
-	if err = run([]string{"enroll"}); err != nil {
+	if err = Run([]string{"enroll"}, "dev"); err != nil {
 		t.Fatal(err)
 	}
 	info, err := os.Stat(path)
@@ -79,14 +80,14 @@ func TestEnrollAndToken(t *testing.T) {
 	if info.Mode().Perm() != 0600 {
 		t.Fatal("machine key file permissions")
 	}
-	if err = run([]string{"token", service}); err != nil {
+	if err = Run([]string{"token", service}, "dev"); err != nil {
 		t.Fatal(err)
 	}
 }
 
 func TestServeDrainsRequests(t *testing.T) {
 	if os.Getenv("LOFN_TEST_SERVE") == "1" {
-		if err := run([]string{"serve"}); err != nil {
+		if err := Run([]string{"serve"}, "dev"); err != nil {
 			t.Fatal(err)
 		}
 		return
@@ -99,10 +100,14 @@ func TestServeDrainsRequests(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	public, err := json.Marshal(jose.JSONWebKey{Key: &k.PublicKey})
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, sig := range []os.Signal{syscall.SIGTERM, os.Interrupt} {
 		t.Run(sig.String(), func(t *testing.T) {
 			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestServeDrainsRequests$")
-			cmd.Env = append(os.Environ(), "LOFN_TEST_SERVE=1", "LOFN_DATABASE_URL="+testpg.URL(t), "LOFN_CONFIG="+`{"issuer":"https://auth.example.org"}`, "LOFN_SIGNING_KEYS="+string(keys))
+			cmd.Env = append(os.Environ(), "LOFN_TEST_SERVE=1", "LOFN_DATABASE_URL="+testpg.URL(t), "LOFN_CONFIG_FILE=../../lofn.example.yaml", "HUB_PUBLIC_JWK="+string(public), "LOFN_SIGNING_KEYS="+string(keys))
 			cmd.Stderr = os.Stderr
 			if err := cmd.Start(); err != nil {
 				t.Fatal(err)
@@ -167,5 +172,41 @@ func TestServeDrainsRequests(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestConfig(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("LOFN_CONFIG_FILE", "")
+	t.Setenv("ORIGIN", "https://auth.example.org/#fragment: value")
+	for _, input := range []string{"issuer: ${ORIGIN}", "issuer: ${MISSING_LOFN_TEST_VAR}", "apps: {app: {typo: value}}"} {
+		if err := os.WriteFile("lofn.yaml", []byte("version: 1\n"+input), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := loadConfig()
+		if input == "issuer: ${ORIGIN}" {
+			if err != nil || cfg.Issuer != os.Getenv("ORIGIN") {
+				t.Fatalf("expansion failed: %v", err)
+			}
+		} else if err == nil {
+			t.Errorf("accepted %q", input)
+		} else if strings.Contains(input, "typo") && (!strings.Contains(err.Error(), "typo") || strings.Contains(err.Error(), "value")) {
+			t.Error("expected the unknown field name without its value")
+		}
+	}
+	t.Setenv("HUB_URL", "https://hub.example.org/mcp")
+	if err := os.WriteFile("lofn.yaml", []byte("version: 1\nservices: {\"${HUB_URL}\": {scopes: [read]}}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if cfg, err := loadConfig(); err != nil || len(cfg.Services["https://hub.example.org/mcp"].Scopes) != 1 {
+		t.Errorf("service key not expanded: %+v, %v", cfg.Services, err)
+	}
+	for input, want := range map[string]string{"newer: x": "(none)", "version: 2\nnewer: x": "2"} {
+		if err := os.WriteFile("lofn.yaml", []byte(input), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := loadConfig(); err == nil || err.Error() != "lofn.yaml: unsupported config version "+want+"; expected 1" {
+			t.Errorf("%q: %v", input, err)
+		}
 	}
 }

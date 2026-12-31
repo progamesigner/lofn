@@ -16,7 +16,9 @@ import (
 	"time"
 	"unicode/utf8"
 
+	pg "github.com/go-jet/jet/v2/postgres"
 	jose "github.com/go-jose/go-jose/v4"
+	"github.com/progamesigner/lofn/internal/db/lofn/public/table"
 	"github.com/progamesigner/lofn/internal/netguard"
 	"github.com/progamesigner/lofn/internal/store"
 	"github.com/progamesigner/lofn/internal/token"
@@ -105,9 +107,9 @@ func (s *Server) Routes(mux *http.ServeMux) {
 }
 
 type Client struct {
-	ID           string   `json:"client_id"`
-	Name         string   `json:"client_name"`
-	RedirectURIs []string `json:"redirect_uris"`
+	ID           string   `json:"client_id" yaml:"-"`
+	Name         string   `json:"client_name" yaml:"client_name"`
+	RedirectURIs []string `json:"redirect_uris" yaml:"redirect_uris"`
 	secretHash   string
 }
 
@@ -191,6 +193,11 @@ func clientName(name string) string {
 	return name[:end]
 }
 
+func hasGrant() pg.BoolExpression {
+	g := table.OAuthGrant
+	return pg.EXISTS(pg.SELECT(g.ID).FROM(g).WHERE(g.ClientID.EQ(table.OAuthClient.ID).AND(g.RevokedAt.IS_NULL())))
+}
+
 func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		RedirectURIs []string `json:"redirect_uris"`
@@ -225,13 +232,16 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback()
 	now := time.Now()
-	if _, err := tx.ExecContext(r.Context(), `DELETE FROM oauth_client c WHERE created_at <= $1
- AND NOT EXISTS (SELECT FROM oauth_grant WHERE client_id=c.id AND revoked_at IS NULL)`, now.Add(-registrationTTL)); err != nil {
+	client := table.OAuthClient
+	if _, err := client.DELETE().WHERE(client.CreatedAt.LT_EQ(pg.TimestampzT(now.Add(-registrationTTL))).AND(pg.NOT(hasGrant()))).
+		ExecContext(r.Context(), tx); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
 		return
 	}
 	var n, recent int
-	if err := tx.QueryRowContext(r.Context(), `SELECT COUNT(*), COUNT(*) FILTER (WHERE created_at > $1) FROM oauth_client`, now.Add(-time.Minute)).Scan(&n, &recent); err != nil {
+	burst := pg.CASE().WHEN(client.CreatedAt.GT(pg.TimestampzT(now.Add(-time.Minute)))).THEN(client.ID)
+	query, args := pg.SELECT(pg.COUNT(client.ID), pg.COUNT(burst)).FROM(client).Sql()
+	if err := tx.QueryRowContext(r.Context(), query, args...).Scan(&n, &recent); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
 		return
 	}
@@ -251,8 +261,9 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 		secretHash = store.Hash(secret)
 	}
 	uris, _ := json.Marshal(in.RedirectURIs)
-	if err := tx.QueryRowContext(r.Context(), `INSERT INTO oauth_client (secret_hash, name, redirect_uris, created_at)
- VALUES ($1, $2, $3, $4) RETURNING 'rc_'||id`, secretHash, name, uris, now).Scan(&id); err != nil {
+	query, args = client.INSERT(client.SecretHash, client.Name, client.RedirectUris, client.CreatedAt).
+		VALUES(secretHash, name, uris, now).RETURNING(pg.String("rc_").CONCAT(client.ID)).Sql()
+	if err := tx.QueryRowContext(r.Context(), query, args...).Scan(&id); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
 		return
 	}
@@ -294,8 +305,10 @@ func (s *Server) client(r *http.Request, id string) (Client, error) {
 	var c Client
 	var uris []byte
 	c.ID = id
-	err := s.db.QueryRowContext(r.Context(), `SELECT name, redirect_uris, secret_hash FROM oauth_client c WHERE id = $1
- AND (created_at > $2 OR EXISTS (SELECT FROM oauth_grant WHERE client_id=c.id AND revoked_at IS NULL))`, store.ID("rc_", id), time.Now().Add(-registrationTTL)).Scan(&c.Name, &uris, &c.secretHash)
+	client := table.OAuthClient
+	query, args := pg.SELECT(client.Name, client.RedirectUris, client.SecretHash).FROM(client).
+		WHERE(client.ID.EQ(store.Ref("rc_", id)).AND(client.CreatedAt.GT(pg.TimestampzT(time.Now().Add(-registrationTTL))).OR(hasGrant()))).Sql()
+	err := s.db.QueryRowContext(r.Context(), query, args...).Scan(&c.Name, &uris, &c.secretHash)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Client{}, errors.New("unknown client_id")
 	}
@@ -410,8 +423,10 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var id string
-	if err = s.db.QueryRowContext(r.Context(), `WITH expired AS (DELETE FROM oauth_request WHERE expires<=now())
- INSERT INTO oauth_request(data) VALUES($1) RETURNING 'ar_'||id`, data).Scan(&id); err != nil {
+	a := table.OAuthRequest
+	expired := pg.CTE("expired").AS(a.DELETE().WHERE(a.Expires.LT_EQ(pg.NOW())))
+	query, args := pg.WITH(expired)(a.INSERT(a.Data).VALUES(data).RETURNING(pg.String("ar_").CONCAT(a.ID))).Sql()
+	if err = s.db.QueryRowContext(r.Context(), query, args...).Scan(&id); err != nil {
 		http.Error(w, "database unavailable", 500)
 		return
 	}

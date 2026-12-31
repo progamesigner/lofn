@@ -4,11 +4,14 @@ package testpg
 import (
 	"crypto/rand"
 	"database/sql"
+	"io"
 	"net/url"
 	"os"
 	"strings"
 	"testing"
 
+	"github.com/amacneil/dbmate/v2/pkg/dbmate"
+	_ "github.com/amacneil/dbmate/v2/pkg/driver/postgres"
 	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
@@ -39,5 +42,13 @@ func URL(t testing.TB) string {
 	q := u.Query()
 	q.Set("search_path", name)
 	u.RawQuery = q.Encode()
+	m := dbmate.New(u)
+	m.MigrationsDir = []string{"../../migrations"}
+	m.AutoDumpSchema = false
+	m.UseMigrationLock = true
+	m.Log = io.Discard
+	if err := m.Migrate(); err != nil {
+		t.Fatal(err)
+	}
 	return u.String()
 }

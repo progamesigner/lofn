@@ -9,6 +9,8 @@ import (
 	"net/url"
 	"strings"
 
+	pg "github.com/go-jet/jet/v2/postgres"
+	"github.com/progamesigner/lofn/internal/db/lofn/public/table"
 	"github.com/progamesigner/lofn/internal/store"
 	"github.com/progamesigner/lofn/internal/web"
 )
@@ -25,7 +27,8 @@ type Request struct {
 func request(tx *sql.Tx, id string) (Request, error) {
 	var data []byte
 	var req Request
-	err := tx.QueryRow("SELECT data FROM oauth_request WHERE id=$1 AND expires>now()", store.ID("ar_", id)).Scan(&data)
+	a := table.OAuthRequest
+	err := store.Row(tx, pg.SELECT(a.Data).FROM(a).WHERE(a.ID.EQ(store.Ref("ar_", id)).AND(a.Expires.GT(pg.NOW())))).Scan(&data)
 	if err != nil {
 		return req, err
 	}
@@ -79,7 +82,8 @@ func (s *Server) consent(w http.ResponseWriter, r *http.Request, tx *sql.Tx, u w
 	if u.User == "" || (!req.First && !u.Fresh()) {
 		return sql.ErrNoRows
 	}
-	if _, err = tx.Exec("DELETE FROM oauth_request WHERE id=$1", store.ID("ar_", id)); err != nil {
+	a := table.OAuthRequest
+	if _, err = a.DELETE().WHERE(a.ID.EQ(store.Ref("ar_", id))).Exec(tx); err != nil {
 		return err
 	}
 	if f("action") == "deny" {
@@ -104,23 +108,30 @@ func (s *Server) consent(w http.ResponseWriter, r *http.Request, tx *sql.Tx, u w
 		}
 	}
 	client := store.ID("rc_", req.ClientID)
-	if strings.HasPrefix(req.ClientID, "rc_") {
-		if err = tx.QueryRow("SELECT 1 FROM oauth_client WHERE id=$1", client).Scan(new(int)); err != nil {
+	var external *string
+	if !strings.HasPrefix(req.ClientID, "rc_") {
+		external = &req.ClientID
+	} else {
+		c := table.OAuthClient
+		if err = store.Row(tx, pg.SELECT(c.ID).FROM(c).WHERE(c.ID.EQ(store.Ref("rc_", req.ClientID)))).Scan(new(string)); err != nil {
 			return err
 		}
 	}
 	var grant string
 	tenant := store.ID("ten_", t)
-	if err = tx.QueryRow(`INSERT INTO oauth_grant(tenant_id,member_id,agent,client_id,external_client,client_name,resource,scope,auth_time)
- VALUES($1,$2,$3,$4,CASE WHEN $4::uuid IS NULL THEN $5::text END,$6,$7,$8,$9) RETURNING 'gr_'||id`,
-		tenant, m.ID, store.ID("agt_", agent), client, req.ClientID, req.ClientName, req.Resource, req.Scope, u.Verified).Scan(&grant); err != nil {
+	g := table.OAuthGrant
+	if err = store.Row(tx, g.INSERT(g.TenantID, g.MemberID, g.Agent, g.ClientID, g.ExternalClient, g.ClientName, g.Resource, g.Scope, g.AuthTime).
+		VALUES(tenant, m.ID, store.ID("agt_", agent), client, external, req.ClientName, req.Resource, req.Scope, u.Verified).
+		RETURNING(pg.String("gr_").CONCAT(g.ID))).Scan(&grant); err != nil {
 		return err
 	}
 	code := store.Code(t)
-	if _, err = tx.Exec("DELETE FROM oauth_code WHERE tenant_id=$1 AND expires<=now()", tenant); err != nil {
+	c := table.OAuthCode
+	if _, err = c.DELETE().WHERE(c.TenantID.EQ(pg.UUID(tenant)).AND(c.Expires.LT_EQ(pg.NOW()))).Exec(tx); err != nil {
 		return err
 	}
-	if _, err = tx.Exec("INSERT INTO oauth_code(tenant_id,hash,grant_id,redirect_uri,challenge) VALUES($1,$2,$3,$4,$5)", tenant, store.Hash(code), store.ID("gr_", grant), req.Redirect, req.Challenge); err != nil {
+	if _, err = c.INSERT(c.TenantID, c.Hash, c.GrantID, c.RedirectURI, c.Challenge).
+		VALUES(tenant, store.Hash(code), store.ID("gr_", grant), req.Redirect, req.Challenge).Exec(tx); err != nil {
 		return err
 	}
 	if err = store.Audit(tx, t, u.User, "connect", grant); err != nil {

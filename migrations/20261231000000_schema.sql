@@ -1,3 +1,4 @@
+-- migrate:up
 CREATE TABLE schema_version(
  version integer PRIMARY KEY, created_at timestamptz NOT NULL DEFAULT now());
 
@@ -138,3 +139,10 @@ CREATE TABLE audit_event(
  tenant_id uuid REFERENCES tenant ON DELETE RESTRICT, actor text NOT NULL,
  action text NOT NULL, target text NOT NULL, UNIQUE(tenant_id,id));
 COMMENT ON COLUMN audit_event.tenant_id IS 'NULL for actions outside a tenant.';
+
+INSERT INTO schema_version(version) VALUES (2);
+
+-- migrate:down
+DROP TABLE audit_event, oauth_token, oauth_code, oauth_grant, oauth_request, oauth_client,
+ assertion, enrollment_code, instance, agent, invite, membership, tenant, webauthn_session,
+ session, passkey, "user", schema_version;

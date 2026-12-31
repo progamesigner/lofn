@@ -5,44 +5,40 @@ Each access token identifies one tenant, one identity and one service.
 
 ## Run
 
-Build with Go 1.27.5 and give Lofn an empty PostgreSQL 18 database and its own role.
-Each replica applies pending migrations under a shared advisory lock at startup.
-Lofn rejects databases created by v0.1.0 and schemas newer than the binary.
+Use Go 1.27.5 and PostgreSQL 18. Copy [lofn.example.yaml](lofn.example.yaml)
+to `lofn.yaml` in the working directory or set `LOFN_CONFIG_FILE` to its path.
+Lofn expands `${VAR}` in strings after parsing YAML. Unknown fields and unset
+variables are errors. Use the same settings on both replicas.
+
+The example reads three environment variables.
+
+- `LOFN_DATABASE_URL` connects to the database with Lofn's own role.
+- `LOFN_SIGNING_KEYS` is a secret JSON Web Key Set. Use P-256 keys with distinct
+  `kid` values. The first key must be private. Lofn signs with it and publishes
+  the public parts of all keys.
+- `HUB_PUBLIC_JWK` is the example service's public P-256 key in JSON. The
+  service keeps its private key.
+
+Start with an empty database. **Only when upgrading from v0.2.1**, run this
+command once before the first migration to mark the existing schema as applied.
 
 ```sh
+psql "$LOFN_DATABASE_URL" -c "CREATE TABLE schema_migrations (version varchar PRIMARY KEY); INSERT INTO schema_migrations VALUES ('20261231000000')"
+```
+
+Keep `schema_version` for v0.2.1 replicas and rollbacks. Run dbmate before
+starting each replica. The migration lock lets replicas start concurrently.
+
+```sh
+DATABASE_URL="$LOFN_DATABASE_URL" go tool dbmate --migrations-dir migrations --no-dump-schema --migration-lock migrate
 go build -ldflags "-X main.version=v$(cat VERSION)" ./cmd/lofn
 ./lofn serve
 ```
 
-Serve the public HTTPS origin through a proxy to port 7841. Set these environment
-variables on each replica. Use the same database and keys on both.
+The image includes `/dbmate` and `/migrations`. Serve the public HTTPS origin
+through a proxy to port 7841.
 
-- `LOFN_DATABASE_URL` is the PostgreSQL connection string.
-- `LOFN_SIGNING_KEYS` is a secret JSON Web Key Set. Use P-256 keys with distinct
-  `kid` values. The first key must be private. Lofn signs with it and publishes
-  the public parts of all keys.
-- `LOFN_CONFIG` is a JSON object. Replace the coordinates below with the service's
-  public JWK. The service keeps its private key.
-
-```json
-{
-  "issuer": "https://auth.example.org",
-  "services": {
-    "https://hub.example.org/mcp": {
-      "scopes": ["read", "write"],
-      "key": {"kty": "EC", "crv": "P-256", "x": "...", "y": "..."}
-    }
-  },
-  "apps": {
-    "vegtam": {
-      "client_name": "Vegtam",
-      "redirect_uris": ["https://vegtam.example.org/callback"]
-    }
-  }
-}
-```
-
-Run `lofn invite` with the database URL and config to print a one-time link.
+Run `lofn invite` with the same configuration to print a one-time link.
 Open it within 24 hours, register a passkey and create a tenant. Owners can
 invite members from the tenant page. For recovery, run `lofn invite --recover
 usr_…`. Recovery replaces passkeys, signs out all old sessions and revokes
@@ -59,6 +55,13 @@ Set `LOFN_MACHINE_FILE` to use a different file for both enrollment and token re
 ```sh
 lofn token https://hub.example.org/mcp
 ```
+
+Workstations need no YAML file. A tenant owner can select services under
+**Machines** and click **Save services** within five minutes of passkey
+verification. Keep at least one service selected or revoke the machine.
+The next token request uses the new selection. Introspection returns
+`active: false` for existing tokens for a removed service. The machine keeps
+its ID and key.
 
 ## Connect an app
 
@@ -85,13 +88,31 @@ to `/oauth/introspect`. Sign a fresh ES256 assertion with the service key.
 Use the service URL for `iss` and `sub`, the Lofn issuer string for `aud`, a
 unique `jti` and an `exp` 30 seconds ahead, as the CLI does. Lofn accepts an
 expiry after its current time and at most 60 seconds ahead. It ignores `iat`
-to allow for clock skew. Require `active` to be true. Other audiences always return false.
+to allow for clock skew.
+
+Services in any language use this HTTP API. There is no Lofn client library.
+Deny access on any error or missing required field. Check all of the following
+on every introspection response.
+
+- `active` is the boolean `true`.
+- `kind` is an identity type the operation allows (`user`, `agent` or `instance`).
+- `tenant` matches the tenant that owns the requested resource.
+- `sub` identifies a principal authorized for that resource in that tenant.
+- `scope` contains the required scope as a complete space-delimited entry.
+
 For active tokens with `kind` set to `instance`, the introspection response
 also includes the machine's registered `name`. The access token omits it.
 
 To rotate keys, publish the new public key on all replicas. Wait five minutes,
 then put its private key first. Keep the old public key until ten minutes after
 the last replica stops signing with it.
+
+## Development
+
+Set `LOFN_TEST_POSTGRES_URL` to a disposable PostgreSQL 18 database named
+`lofn` and run `go test -race ./...`. After changing migrations, apply them
+to that database and run `DATABASE_URL="$LOFN_TEST_POSTGRES_URL" go generate ./internal/store`.
+Commit the generated files under `internal/db`.
 
 ## License
 

@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 
+	pg "github.com/go-jet/jet/v2/postgres"
+	"github.com/progamesigner/lofn/internal/db/lofn/public/table"
 	"github.com/progamesigner/lofn/internal/store"
 	"github.com/progamesigner/lofn/internal/testpg"
 )
@@ -36,10 +38,8 @@ func TestRejectIncompatibleSchema(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer db.Close()
-		if _, err = db.Exec("CREATE TABLE schema_version(version integer NOT NULL)"); err != nil {
-			t.Fatal(err)
-		}
-		if _, err = db.Exec("INSERT INTO schema_version VALUES($1)", version); err != nil {
+		v := table.SchemaVersion
+		if _, err = v.UPDATE(v.Version).SET(version).WHERE(pg.Bool(true)).Exec(db); err != nil {
 			t.Fatal(err)
 		}
 		s, err := store.Open(t.Context(), dsn)
@@ -49,9 +49,9 @@ func TestRejectIncompatibleSchema(t *testing.T) {
 		} else if !strings.Contains(err.Error(), "version") {
 			t.Error(err)
 		}
-		var tables int
-		if err := db.QueryRow("SELECT count(*) FROM pg_tables WHERE schemaname=current_schema()").Scan(&tables); err != nil || tables != 1 {
-			t.Errorf("tables=%d err=%v", tables, err)
+		var got int
+		if err := store.Row(db, v.SELECT(v.Version)).Scan(&got); err != nil || got != version {
+			t.Errorf("version=%d err=%v", got, err)
 		}
 	}
 }
