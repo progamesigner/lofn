@@ -181,6 +181,12 @@ func invite(tx *sql.Tx, tenant, hash string) (string, error) {
 	return recovery, err
 }
 
+func requireVerification(w http.ResponseWriter) error {
+	w.Header().Set("Lofn-Reverify", "true")
+	http.Error(w, "Verify your passkey again", http.StatusForbidden)
+	return nil
+}
+
 func (s *Server) begin(w http.ResponseWriter, r *http.Request, tx *sql.Tx, current Session) error {
 	c := ceremony{Action: r.PostFormValue("action"), Key: r.PostFormValue("key"), Session: current.ID}
 	var opts any
@@ -192,7 +198,7 @@ func (s *Server) begin(w http.ResponseWriter, r *http.Request, tx *sql.Tx, curre
 		var u user
 		if c.Action == "add" {
 			if !current.Fresh() {
-				return sql.ErrNoRows
+				return requireVerification(w)
 			}
 			u, err = load(tx, current.User)
 		} else {
@@ -311,7 +317,7 @@ func (s *Server) finish(w http.ResponseWriter, r *http.Request, tx *sql.Tx, curr
 		}
 	} else {
 		if c.Action == "add" && !current.Fresh() {
-			return sql.ErrNoRows
+			return requireVerification(w)
 		}
 		k, err = s.wa.FinishRegistration(user{ID: c.ID, Name: c.Name}, *c.Data, r)
 		if err != nil {

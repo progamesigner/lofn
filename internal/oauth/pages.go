@@ -80,7 +80,7 @@ func (s *Server) consent(w http.ResponseWriter, r *http.Request, tx *sql.Tx, u w
 		return err
 	}
 	if u.User == "" || (!req.First && !u.Fresh()) {
-		return sql.ErrNoRows
+		return web.Login(w, "/oauth/authorize/continue?request="+url.QueryEscape(id))
 	}
 	a := table.OAuthRequest
 	if _, err = a.DELETE().WHERE(a.ID.EQ(store.Ref("ar_", id))).Exec(tx); err != nil {

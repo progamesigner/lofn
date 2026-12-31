@@ -119,7 +119,7 @@ type view struct {
 	Tenants, Keys, Devices, Agents, Members, Grants []Item
 	Machines                                        []machine
 	Code, Result, Remove, Return                    string
-	Recover, Join                                   bool
+	Recover, Join, Reverify                         bool
 }
 
 func (s *Server) home(w http.ResponseWriter, r *http.Request, tx *sql.Tx, u Session) error {
@@ -225,7 +225,9 @@ func (s *Server) manage(w http.ResponseWriter, r *http.Request, tx *sql.Tx, u Se
 	f := r.PostFormValue
 	action, id, t, name := f("action"), f("id"), f("tenant"), strings.TrimSpace(f("name"))
 	if !u.Fresh() && slices.Contains([]string{"invite", "enroll", "services", "agent", "passkey", "promote"}, action) {
-		return sql.ErrNoRows
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusForbidden)
+		return page.Execute(w, view{Reverify: true})
 	}
 	var result string
 	var err error

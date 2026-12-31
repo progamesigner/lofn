@@ -4,7 +4,8 @@
 <title>Lofn</title>
 <style>body{font:1rem/1.6 system-ui;margin:3rem auto;padding:0 1rem;max-width:46rem;color:#152939;overflow-wrap:anywhere}button,input,select{padding:.5rem;margin:.2rem}form{margin:.5rem 0}h2{border-top:1px solid #ddd;padding-top:1rem}code{background:#eef;padding:.5rem}</style>
 <h1><a href="/">Lofn</a></h1>
-{{if .Result}}<p>Copy this now.</p><code>{{.Result}}</code>
+{{if .Reverify}}{{template "reverify"}}
+{{else if .Result}}<p>Copy this now.</p><code>{{.Result}}</code>
 {{else if .Code}}
 {{if and .User .Join}}
 <form method="post" action="/invite"><input type="hidden" name="code" value="{{.Code}}"><button>Join with {{.Name}}</button></form>{{end}}
@@ -19,7 +20,7 @@
 {{else if or (not .User) .Return}}{{template "login"}}
 {{else}}
 <p>{{.Name}} · {{.User}}</p>
-{{if not .Fresh}}<p>Verify again before making sensitive changes.</p>{{template "login"}}{{end}}
+{{if not .Fresh}}{{template "reverify"}}{{end}}
 {{range .Tenants}}<a href="/?tenant={{.ID}}">{{.Name}}</a> {{end}}
 <form method="post"><input name="name" placeholder="Tenant name" required><button name="action" value="tenant">Create tenant</button></form>
 {{with .Member.Tenant}}
@@ -48,6 +49,7 @@
 <h2>Devices</h2>
 {{range .Devices}}<form method="post">{{.Name}}{{if eq .ID $.ID}} (current){{end}}<input type="hidden" name="id" value="{{.ID}}"><button name="action" value="device">Sign out</button></form>{{end}}
 {{end}}
+{{define "reverify"}}<p>It’s been more than five minutes since you verified your passkey. Verify your passkey again, then retry the change.</p>{{template "login"}}{{end}}
 {{define "login"}}<form class="key"><input type="hidden" name="action" value="login"><button>Sign in with a passkey</button></form>{{end}}
 <p id="error" role="alert"></p>
 <script>
@@ -56,12 +58,14 @@ for (const form of document.querySelectorAll('.key')) form.onsubmit = async even
  try {
   const body = new URLSearchParams(new FormData(form))
   const response = await fetch('/passkey/begin', {method:'POST',body})
+  if (response.headers.has('Lofn-Reverify')) return location.replace(location.href)
   if (!response.ok) throw Error(await response.text())
   const {publicKey} = await response.json()
   const login = body.get('action') === 'login'
   const key = login ? await navigator.credentials.get({publicKey:PublicKeyCredential.parseRequestOptionsFromJSON(publicKey)})
                     : await navigator.credentials.create({publicKey:PublicKeyCredential.parseCreationOptionsFromJSON(publicKey)})
   const result = await fetch('/passkey/finish',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(key)})
+  if (result.headers.has('Lofn-Reverify')) return location.replace(location.href)
   if (!result.ok) throw Error(await result.text())
   location.href = {{.Return}} || (login ? location.href : '/')
  } catch (e) { document.getElementById('error').textContent = e.message }

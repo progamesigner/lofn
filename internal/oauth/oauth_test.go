@@ -644,14 +644,28 @@ func TestRecoveryAndSecurityChecks(t *testing.T) {
 	check(t, e)
 	edit := action(tenant, "services", id)
 	edit.Set("service", other)
-	expect(t, call(p.a, "/", edit, u.cookie), 403)
+	page := expect(t, call(p.a, "/?tenant="+tenant, edit, u.cookie), 403).Body.String()
+	if !strings.Contains(page, "Verify your passkey again") || !strings.Contains(page, `value="login"`) {
+		t.Error("missing passkey verification prompt")
+	}
 	for _, op := range []string{"invite", "agent", "enroll", "promote"} {
 		f := action(tenant, op, mid)
 		f.Set("name", "test")
 		f.Set("service", service)
 		expect(t, call(p.a, "/", f, u.cookie), 403)
 	}
-	expect(t, call(p.a, "/passkey/begin", form{"action": {"add"}}, u.cookie), 403)
+	add := expect(t, call(p.a, "/passkey/begin", form{"action": {"add"}}, u.cookie), 403)
+	if add.Header().Get("Lofn-Reverify") != "true" {
+		t.Error("missing passkey verification request")
+	}
+	q := form{"response_type": {"code"}, "client_id": {p.client()}, "resource": {service}, "code_challenge": {"test"}, "code_challenge_method": {"S256"}}
+	_, request, _ := strings.Cut(expect(t, call(p.a, "/oauth/authorize?"+q.Encode(), nil), 303).Header().Get("Location"), "request=")
+	page = expect(t, call(p.a, "/oauth/authorize", form{"request": {request}, "action": {"approve"}}, u.cookie), 200).Body.String()
+	if !strings.Contains(page, `value="login"`) || !strings.Contains(page, request) {
+		t.Error("missing passkey verification on consent")
+	}
+	p.passkey("", "login", &u)
+	expect(t, call(p.a, "/?tenant="+tenant, nil, u.cookie), 200)
 	old := u
 	p.passkey(p.invite(u.id), "recover", &u)
 	expect(t, call(p.a, "/", action(tenant, "invite", ""), old.cookie), 403)
