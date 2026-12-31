@@ -278,10 +278,13 @@ func (s *Server) accept(w http.ResponseWriter, r *http.Request, tx *sql.Tx, curr
 	if current.User == "" || tenant == "" {
 		return sql.ErrNoRows
 	}
-	if err := consume(tx, tenant, store.Hash(code), current.User); err != nil {
-		return err
+	_, err := Membership(tx, tenant, current.User)
+	if errors.Is(err, sql.ErrNoRows) {
+		if err = consume(tx, tenant, store.Hash(code), current.User); err == nil {
+			err = tx.Commit()
+		}
 	}
-	if err := tx.Commit(); err != nil {
+	if err != nil {
 		return err
 	}
 	http.Redirect(w, r, "/?tenant="+tenant, 303)

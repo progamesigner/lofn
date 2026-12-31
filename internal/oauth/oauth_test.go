@@ -282,6 +282,10 @@ func TestOneUseInviteEnrollmentAuthorizationAcrossServers(t *testing.T) {
 	tenant := p.tenant(u)
 	code = p.code(u, tenant, "enroll")
 	p.race("/v1/enroll", enrollment(t, code, key(t)), enrollment(t, code, key(t)), nil, nil, 201, 400)
+	code = p.code(u, tenant, "invite")
+	for _, cookie := range []*http.Cookie{u.cookie, p.user().cookie} {
+		expect(t, call(p.a, "/invite", form{"code": {code}}, cookie), 303)
+	}
 	client := p.client()
 	f := exchange(client, p.authorize(u, tenant, client))
 	p.race("/oauth/token", f, f, nil, nil, 200, 400)
