@@ -69,6 +69,7 @@ Discover endpoints at `/.well-known/oauth-authorization-server`. Use the
 authorization code flow with S256 PKCE and one `resource` URL. Omitting `scope`
 requests every configured scope for that service. Configured apps represent
 users. Dynamically registered apps and client metadata URLs represent agents.
+A dynamic registration expires after 24 hours unless it has an active connection.
 
 Keep the latest refresh token for up to 60 days. If the response was lost,
 retry within 30 seconds. Reusing the old token later or after using its
@@ -78,9 +79,7 @@ successor revokes the connection.
 
 Cache `/.well-known/jwks.json` for five minutes. Select the key by `kid` and
 verify the ES256 signature, `typ` (`at+jwt`), `iss`, your exact `aud` and `exp`.
-Check `kind` (`user`, `agent` or `instance`), `sub`, `tenant` and the required
-space-separated scopes before granting access. Only user tokens carry
-`auth_time`. Offline verification can accept revoked tokens for up to ten minutes.
+Offline verification can accept revoked tokens for up to ten minutes.
 
 For immediate revocation checks, POST form fields `token`, `client_assertion_type`
 (`urn:ietf:params:oauth:client-assertion-type:jwt-bearer`) and `client_assertion`
@@ -88,20 +87,19 @@ to `/oauth/introspect`. Sign a fresh ES256 assertion with the service key.
 Use the service URL for `iss` and `sub`, the Lofn issuer string for `aud`, a
 unique `jti` and an `exp` 30 seconds ahead, as the CLI does. Lofn accepts an
 expiry after its current time and at most 60 seconds ahead. It ignores `iat`
-to allow for clock skew.
+to allow for clock skew. The response must have `active` set to the boolean
+`true`. For machines it also includes the registered `name`, which the access
+token omits.
 
-Services in any language use this HTTP API. There is no Lofn client library.
-Deny access on any error or missing required field. Check all of the following
-on every introspection response.
+With either method, check these fields before granting access. Deny access on
+any error or missing field.
 
-- `active` is the boolean `true`.
 - `kind` is an identity type the operation allows (`user`, `agent` or `instance`).
 - `tenant` matches the tenant that owns the requested resource.
 - `sub` identifies a principal authorized for that resource in that tenant.
 - `scope` contains the required scope as a complete space-delimited entry.
 
-For active tokens with `kind` set to `instance`, the introspection response
-also includes the machine's registered `name`. The access token omits it.
+Only user tokens carry `auth_time`. There is no Lofn client library.
 
 To rotate keys, publish the new public key on all replicas. Wait five minutes,
 then put its private key first. Keep the old public key until ten minutes after
