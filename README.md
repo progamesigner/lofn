@@ -41,8 +41,9 @@ through a proxy to port 7841.
 Run `lofn invite` with the same configuration to print a one-time link.
 Open it within 24 hours, register a passkey and create a tenant. Owners can
 invite members from the tenant page. For recovery, run `lofn invite --recover
-usr_…`. Recovery replaces passkeys, signs out all old sessions and revokes
-first-party app connections. Agents and machines stay connected.
+usr_…`. Recovery replaces passkeys, signs out all old sessions, revokes
+first-party app connections and cancels pending invites and enrollment codes
+the user created. Agents and machines stay connected.
 
 ## Enroll a machine
 

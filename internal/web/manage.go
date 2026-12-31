@@ -327,14 +327,17 @@ func (s *Server) manage(w http.ResponseWriter, r *http.Request, tx *sql.Tx, u Se
 			}
 			err = change(tx, member.UPDATE(member.Role, member.RevokedAt, member.UpdatedAt).SET("member", revoked, pg.NOW()).
 				WHERE(match.AND(pg.NOT(owner).OR(pg.EXISTS(another)))))
+			if err == nil {
+				invite := table.Invite
+				_, err = invite.DELETE().WHERE(invite.TenantID.EQ(tenant).AND(invite.Creator.EQ(target))).Exec(tx)
+			}
 			if err == nil && action == "remove" {
-				code, invite := table.EnrollmentCode, table.Invite
+				code := table.EnrollmentCode
 				removed := Member{Tenant: t, ID: id}
 				for _, q := range []pg.Statement{
 					a.UPDATE(a.RevokedAt, a.UpdatedAt).SET(pg.NOW(), pg.NOW()).WHERE(removed.agents()),
 					i.UPDATE(i.RevokedAt, i.UpdatedAt).SET(pg.NOW(), pg.NOW()).WHERE(removed.instances()),
 					code.DELETE().WHERE(code.TenantID.EQ(tenant).AND(code.Creator.EQ(target))),
-					invite.DELETE().WHERE(invite.TenantID.EQ(tenant).AND(invite.Creator.EQ(target))),
 					revokeGrants(tenant, target, false, pg.Bool(true)),
 				} {
 					if _, err = q.Exec(tx); err != nil {

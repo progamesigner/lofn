@@ -335,11 +335,13 @@ func (s *Server) finish(w http.ResponseWriter, r *http.Request, tx *sql.Tx, curr
 		}
 		if c.Action == "recover" {
 			userID := store.Ref("usr_", c.ID)
-			g, m, i := table.OAuthGrant, table.Membership, table.Invite
+			g, m, i, e := table.OAuthGrant, table.Membership, table.Invite, table.EnrollmentCode
 			for _, q := range []pg.Statement{
 				table.Session.DELETE().WHERE(table.Session.UserID.EQ(userID)),
 				table.Passkey.DELETE().WHERE(table.Passkey.UserID.EQ(userID)),
 				i.DELETE().WHERE(i.TenantID.IS_NULL().AND(i.Recovery.EQ(userID))),
+				i.DELETE().USING(m).WHERE(pg.AND(i.TenantID.EQ(m.TenantID), i.Creator.EQ(m.ID), m.UserID.EQ(userID))),
+				e.DELETE().USING(m).WHERE(pg.AND(e.TenantID.EQ(m.TenantID), e.Creator.EQ(m.ID), m.UserID.EQ(userID))),
 				g.UPDATE(g.RevokedAt, g.UpdatedAt).SET(pg.NOW(), pg.NOW()).FROM(m).
 					WHERE(pg.AND(g.TenantID.EQ(m.TenantID), g.MemberID.EQ(m.ID), m.UserID.EQ(userID), g.Agent.IS_NULL(), g.RevokedAt.IS_NULL())),
 			} {

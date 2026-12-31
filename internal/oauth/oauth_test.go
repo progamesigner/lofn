@@ -482,8 +482,12 @@ func TestRevocationImmediatelyStopsExchangeAndIntrospection(t *testing.T) {
 	expect(t, call(p.b, "/oauth/token", refresh("native", field(t, user, "refresh_token"))), 400)
 	expect(t, call(p.b, "/v1/enroll", enrollment(t, pending, key(t))), 400)
 	expect(t, call(p.b, "/oauth/token", assertion(t, id, tenant, k)), 401)
-	p.join(u, member, tenant)
+	mid = p.join(u, member, tenant)
 	p.active(field(t, user, "access_token"), service, false)
+	expect(t, call(p.a, "/", action(tenant, "promote", mid), u.cookie), 303)
+	invite := p.code(member, tenant, "invite")
+	expect(t, call(p.a, "/", action(tenant, "demote", mid), u.cookie), 303)
+	expect(t, call(p.b, "/invite", form{"code": {invite}}, p.user().cookie), 403)
 }
 
 func TestTenantIsolation(t *testing.T) {
@@ -667,7 +671,10 @@ func TestRecoveryAndSecurityChecks(t *testing.T) {
 	p.passkey("", "login", &u)
 	expect(t, call(p.a, "/?tenant="+tenant, nil, u.cookie), 200)
 	old := u
+	invite, enroll := p.code(u, tenant, "invite"), p.code(u, tenant, "enroll")
 	p.passkey(p.invite(u.id), "recover", &u)
+	expect(t, call(p.a, "/invite", form{"code": {invite}}, p.user().cookie), 403)
+	expect(t, call(p.a, "/v1/enroll", enrollment(t, enroll, key(t))), 400)
 	expect(t, call(p.a, "/", action(tenant, "invite", ""), old.cookie), 403)
 	old.cookie = nil
 	raw, c := p.begin("", "login", &old)
